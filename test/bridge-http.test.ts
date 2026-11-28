@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -7,12 +8,16 @@ import { ApiError, StreamInputState } from '@tencent-connect/qqbot-nodejs';
 import type { StreamMessageRequest } from '@tencent-connect/qqbot-nodejs/protocol';
 import {
   buildInboundMessageText,
+  cleanupStaleStateFiles,
   createBridgeRuntime,
   formatUserFacingBridgeError,
+  rotateLogFileIfNeeded,
+  splitMarkdownChunks,
   startTypingKeepalive,
 } from '../src/bridge.ts';
 import { parseConfig } from '../src/config.ts';
-import { AttachmentError } from '../src/protocol.ts';
+import type { Observer } from '../src/observe.ts';
+import { AttachmentError, digest } from '../src/protocol.ts';
 
 test('bridge HTTP server enforces auth, validates events, and accepts bound scopes', async () => {
   const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-bridge-'));
@@ -63,8 +68,12 @@ test('bridge HTTP server enforces auth, validates events, and accepts bound scop
     await recoverRuntime.close();
     const health = await fetch(`${baseUrl}/health`);
     assert.equal(health.status, 200);
+    const healthQuery = await fetch(`${baseUrl}/health?probe=1`);
+    assert.equal(healthQuery.status, 200);
     const ready = await fetch(`${baseUrl}/ready`);
     assert.equal(ready.status, 200);
+    const readyQuery = await fetch(`${baseUrl}/ready?check=1`);
+    assert.equal(readyQuery.status, 200);
 
     const noAuth = await fetch(`${baseUrl}/events`, { method: 'POST', body: '{}' });
     assert.equal(noAuth.status, 401);
@@ -191,7 +200,18 @@ test('formatUserFacingBridgeError surfaces actionable Chinese reasons for every 
   assert.match(formatUserFacingBridgeError(httpErr), /HTTP 403/);
 
   const connErr = new Error('fetch failed: connect ECONNREFUSED 127.0.0.1:3773');
-  assert.match(formatUserFacingBridgeError(connErr), /无法连接本地 T3 Code/);
+  const formattedConn = formatUserFacingBridgeError(connErr, {
+    t3: { origin: 'http://127.0.0.1:3773', executable: 't3', prefix: [], env: {} },
+    attachments: {
+      maxInboundBytes: 200 * 1024 * 1024,
+      maxPerMessage: 10,
+      downloadIdleTimeoutMs: 30_000,
+      downloadTotalTimeoutMs: 300_000,
+      uploadTimeoutMs: 120_000,
+    },
+  });
+  assert.match(formattedConn, /无法连接本地 T3 Code 服务（127\.0\.0\.1:3773）/);
+  assert.doesNotMatch(formattedConn, /https?:\/\//);
 });
 
 test('observeRun sanitizes T3 internal links in C2C stream and completes in 1 bubble with 0 fallback sendText calls', async () => {
@@ -748,6 +768,432 @@ test('observeRun awaits in-flight frame-0 failure before complete() and falls ba
     assert.deepEqual(plainTexts, ['快速完成回复']);
   } finally {
     await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('splitMarkdownChunks preserves paragraph breaks and closes/reopens fenced code blocks within maxChars', () => {
+  const md = [
+    '第一段说明文本。',
+    '',
+    '```ts',
+    'const alpha = 1;',
+    'const beta = 2;',
+    'const gamma = 3;',
+    'const delta = 4;',
+    '```',
+    '',
+    '尾段总结。',
+  ].join('\n');
+
+  const chunks = splitMarkdownChunks(md, 48);
+  assert.ok(chunks.length >= 2, `expected multiple chunks, got ${chunks.length}`);
+  for (const chunk of chunks) {
+    assert.ok(Array.from(chunk).length <= 48, `chunk exceeded 48 chars: ${chunk}`);
+    const fences = chunk.match(/^```/gm) ?? [];
+    assert.equal(fences.length % 2, 0, `unbalanced code fence in chunk:\n${chunk}`);
+  }
+  assert.ok(chunks.some(c => c.includes('```ts')));
+});
+
+test('observeRun handles fast terminal single-frame stream, streaming overflow hint, empty-sanitized fallback, and slow task notice', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-stream-ux-'));
+  const config = parseConfig(
+    {
+      stateDir: join(dir, 'state'),
+      t3: { origin: 'http://127.0.0.1:3773' },
+      bridge: { host: '127.0.0.1', port: 18999, maxMessageChars: 100 },
+      bindings: [],
+    },
+    join(dir, 'config.json'),
+  );
+
+  const streamFrames: StreamMessageRequest[] = [];
+  const plainTexts: string[] = [];
+
+  const runtime = await createBridgeRuntime(
+    config,
+    { appId: 'app-1', appSecret: 'sec-1', bridgeSecret: 'secret-token' },
+    {
+      listen: false,
+      attachFileLogger: false,
+      slowTaskNoticeMs: 25,
+      withReadSession: fn => fn('test-token'),
+      sendC2CStreamMessage: async (_creds, _openid, req) => {
+        streamFrames.push({ ...req });
+        return { id: req.stream_msg_id ?? 'single-stream-1', timestamp: Date.now() };
+      },
+      sendText: async (_reply, text) => {
+        plainTexts.push(text);
+        return { id: `plain-${plainTexts.length}` };
+      },
+      readReplyImpl: async (_origin, _token, _threadId, runId, opts = {}) => {
+        const now = new Date().toISOString();
+        if (runId === 'run-fast') {
+          // Fast terminal: skips onUpdate completely -> should send single-frame index=0 DONE
+          await opts.onMessage?.({ id: 'item-fast', text: '**极速回复**', updatedAt: now });
+          return { body: '**极速回复**', status: 'completed', completedAt: now, lastBodyAt: Date.now(), backgroundTaskIds: [] };
+        }
+        if (runId === 'run-overflow') {
+          opts.onUpdate?.({ id: 'item-ov', text: '甲'.repeat(150), updatedAt: now });
+          await new Promise(r => setTimeout(r, 15));
+          await opts.onMessage?.({ id: 'item-ov', text: '甲'.repeat(150), updatedAt: now });
+          return { body: '甲'.repeat(150), status: 'completed', completedAt: now, lastBodyAt: Date.now(), backgroundTaskIds: [] };
+        }
+        if (runId === 'run-blank-link') {
+          await opts.onMessage?.({ id: 'item-bl', text: '[](file:///C:/secret.txt)', updatedAt: now });
+          return { body: '[](file:///C:/secret.txt)', status: 'completed', completedAt: now, lastBodyAt: Date.now(), backgroundTaskIds: [] };
+        }
+        // run-slow: waits past slowTaskNoticeMs before producing text
+        await new Promise(r => setTimeout(r, 55));
+        await opts.onMessage?.({ id: 'item-slow', text: '慢任务完成', updatedAt: now });
+        return { body: '慢任务完成', status: 'completed', completedAt: now, lastBodyAt: Date.now(), backgroundTaskIds: [] };
+      },
+    },
+  );
+
+  try {
+    // 1. Fast terminal single-frame stream
+    await runtime.observeRun('k-fast', { scope: 'c2c', targetId: 'U1', msgId: 'M1' }, 't1', 'run-fast', 0, true);
+    assert.equal(plainTexts.length, 0);
+    assert.equal(streamFrames.length, 1);
+    assert.equal(streamFrames[0].index, 0);
+    assert.equal(streamFrames[0].input_state, StreamInputState.DONE);
+    assert.equal(streamFrames[0].content_raw, '**极速回复**');
+
+    // 2. Streaming overflow shows continuation hint within maxChars
+    streamFrames.length = 0;
+    await runtime.observeRun('k-ov', { scope: 'c2c', targetId: 'U1', msgId: 'M2' }, 't1', 'run-overflow', 0, true);
+    assert.ok(streamFrames[0].content_raw.includes('内容较长，继续生成中'));
+    assert.ok(Array.from(streamFrames[0].content_raw).length <= 100);
+
+    // 3. Empty sanitized fallback prevents 0-message silent drop
+    streamFrames.length = 0;
+    await runtime.observeRun('k-bl', { scope: 'c2c', targetId: 'U1', msgId: 'M3' }, 't1', 'run-blank-link', 0, true);
+    assert.equal(streamFrames[0].content_raw, '「内部链接」');
+
+    // 4. Slow task notice fires when no text arrives within threshold
+    plainTexts.length = 0;
+    await runtime.observeRun('k-slow', { scope: 'group', targetId: 'G1', msgId: 'M4' }, 't1', 'run-slow', 0, true);
+    assert.ok(plainTexts.some(t => t.includes('任务处理中，请稍候')));
+    assert.ok(plainTexts.includes('慢任务完成'));
+  } finally {
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('observeRun closes orphan bubble with plain Markdown or minimal DONE when non-link DONE fails', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-orphan-'));
+  const config = parseConfig(
+    {
+      stateDir: join(dir, 'state'),
+      t3: { origin: 'http://127.0.0.1:3773' },
+      bridge: { host: '127.0.0.1', port: 18999 },
+      bindings: [],
+    },
+    join(dir, 'config.json'),
+  );
+
+  const frames: StreamMessageRequest[] = [];
+  const plainTexts: string[] = [];
+
+  const runtime = await createBridgeRuntime(
+    config,
+    { appId: 'app-1', appSecret: 'sec-1', bridgeSecret: 'secret-token' },
+    {
+      listen: false,
+      attachFileLogger: false,
+      withReadSession: fn => fn('test-token'),
+      sendC2CStreamMessage: async (_creds, _openid, req) => {
+        frames.push({ ...req });
+        if (req.input_state === StreamInputState.DONE && req.content_raw.includes('**')) {
+          throw new ApiError('markdown rejected', 400, '/v2/users/U1/stream_messages', 304003, 'bad markdown');
+        }
+        return { id: req.stream_msg_id ?? 'orphan-bubble-1', timestamp: Date.now() };
+      },
+      sendText: async (_reply, text) => {
+        plainTexts.push(text);
+        return { id: 'plain-1' };
+      },
+      readReplyImpl: async (_origin, _token, _threadId, _runId, opts = {}) => {
+        const now = new Date().toISOString();
+        opts.onUpdate?.({ id: 'item-1', text: '草稿', updatedAt: now });
+        await new Promise(r => setTimeout(r, 15));
+        await opts.onMessage?.({ id: 'item-1', text: '## **标题**\n正文内容', updatedAt: now });
+        return { body: '## **标题**\n正文内容', status: 'completed', completedAt: now, lastBodyAt: Date.now(), backgroundTaskIds: [] };
+      },
+    },
+  );
+
+  try {
+    await runtime.observeRun('k-md', { scope: 'c2c', targetId: 'U1', msgId: 'M1' }, 't1', 'run-md', 0, true);
+    assert.equal(plainTexts.length, 0);
+    assert.equal(frames.length, 3);
+    assert.equal(frames[2].input_state, StreamInputState.DONE);
+    assert.equal(frames[2].content_raw, '标题\n正文内容');
+  } finally {
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('startup recovery scans unfinished .run.json, live=false falls back on expired msg_id and awaits relayBackground', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-recover-'));
+  const stateDir = join(dir, 'state');
+  await mkdir(stateDir, { recursive: true });
+  const config = parseConfig(
+    {
+      stateDir,
+      t3: { origin: 'http://127.0.0.1:3773' },
+      bridge: { host: '127.0.0.1', port: 18999, proactiveBackgroundReports: true },
+      bindings: [],
+    },
+    join(dir, 'config.json'),
+  );
+
+  // Pre-seed an unfinished .run.json
+  await writeFile(
+    join(stateDir, digest('run-startup-1') + '.run.json'),
+    JSON.stringify({
+      key: 'k-start',
+      scope: 'c2c:U_REC',
+      scopeHash: digest('c2c:U_REC'),
+      reply: { scope: 'c2c', targetId: 'U_REC', msgId: 'EXPIRED_MSG' },
+      thread: 'thread-rec',
+      runId: 'run-startup-1',
+      workspace: dir,
+      sequence: 0,
+    }),
+  );
+
+  const delivered: { msgId?: string; text: string }[] = [];
+  const runtime = await createBridgeRuntime(
+    config,
+    { appId: 'app-1', appSecret: 'sec-1', bridgeSecret: 'secret-token' },
+    {
+      listen: false,
+      attachFileLogger: false,
+      autoRecoverOnStartup: true,
+      withReadSession: fn => fn('test-token'),
+      observerImpl: {
+        read: async () => ({
+          items: [
+            {
+              itemId: 'bg-item-1',
+              type: 'subagent',
+              runId: 'run-startup-1',
+              status: 'completed',
+              title: '子任务A',
+              position: 1,
+              text: '后台执行完毕',
+            },
+          ],
+          recentRuns: [],
+          thread: { pendingRequestCount: 0 },
+        }),
+        close: async () => {},
+      } as unknown as Observer,
+      sendText: async (reply, text) => {
+        if (reply.msgId === 'EXPIRED_MSG') {
+          throw new ApiError('msg_id expired', 400, '/v2/users/U_REC/messages', 40034005, 'msg_id expired');
+        }
+        delivered.push({ msgId: reply.msgId, text });
+        return { id: `ok-${delivered.length}` };
+      },
+      readReplyImpl: async (_origin, _token, _threadId, _runId, opts = {}) => {
+        const now = new Date().toISOString();
+        await opts.onMessage?.({ id: 'item-rec', text: '恢复的主回复', updatedAt: now });
+        return {
+          body: '恢复的主回复',
+          status: 'completed',
+          completedAt: now,
+          lastBodyAt: Date.now(),
+          backgroundTaskIds: ['bg-item-1'],
+        };
+      },
+    },
+  );
+
+  try {
+    // Wait for async startup recovery (including awaited relayBackground) to finish
+    for (let i = 0; i < 40 && delivered.length < 2; i++) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.equal(delivered.length, 2);
+    assert.equal(delivered[0].msgId, undefined);
+    assert.equal(delivered[0].text, '恢复的主回复');
+    assert.equal(delivered[1].msgId, undefined);
+    assert.match(delivered[1].text, /子任务A · completed\n后台执行完毕/);
+    assert.ok(existsSync(join(stateDir, digest('run-startup-1') + '.delivered')));
+  } finally {
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('bridge serializes inbound dispatch per scope, accepts pure-quote & unknown slash hints, and delays autoSettleThread until active runs reach 0', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-serial-'));
+  const config = parseConfig(
+    {
+      stateDir: join(dir, 'state'),
+      t3: { origin: 'http://127.0.0.1:3773' },
+      bridge: { host: '127.0.0.1', port: 18999, autoSettleThread: true, enableStreaming: false },
+      bindings: [{ scope: 'c2c:U_SER', workspace: dir, threadId: 'thread-ser' }],
+    },
+    join(dir, 'config.json'),
+  );
+  config.bridge.port = 0;
+
+  const dispatchedTexts: string[] = [];
+  const sentTexts: string[] = [];
+  let settleCount = 0;
+  let releaseRun1!: () => void;
+  let releaseRun2!: () => void;
+  let runSeq = 0;
+
+  const runtime = await createBridgeRuntime(
+    config,
+    { appId: 'app-1', appSecret: 'sec-1', bridgeSecret: 'secret-token' },
+    {
+      attachFileLogger: false,
+      autoRecoverOnStartup: false,
+      checkT3Health: async () => true,
+      withReadSession: fn => fn('test-token'),
+      sendText: async (_reply, text) => {
+        sentTexts.push(text);
+        return { id: `m-${sentTexts.length}` };
+      },
+      dispatchMessageImpl: async (_origin, _token, msg) => {
+        const mySeq = ++runSeq;
+        // Make first dispatch slower than second to prove serial queue preserves arrival order!
+        if (mySeq === 1) await new Promise(r => setTimeout(r, 35));
+        dispatchedTexts.push(msg.text);
+        return { runId: `run-ser-${mySeq}`, sequence: mySeq };
+      },
+      readReplyImpl: async (_origin, _token, _threadId, runId, opts = {}) => {
+        const now = new Date().toISOString();
+        if (runId === 'run-ser-1') {
+          await new Promise<void>(r => {
+            releaseRun1 = r;
+          });
+        } else {
+          await new Promise<void>(r => {
+            releaseRun2 = r;
+          });
+        }
+        await opts.onMessage?.({ id: `item-${runId}`, text: `done:${runId}`, updatedAt: now });
+        return { body: `done:${runId}`, status: 'completed', completedAt: now, lastBodyAt: Date.now(), backgroundTaskIds: [] };
+      },
+      settleThreadImpl: async () => {
+        settleCount++;
+      },
+    },
+  );
+
+  const addr = runtime.server!.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Unknown slash command returns lightweight Chinese hint instead of dispatching to AI
+    const rUnknown = await fetch(`${baseUrl}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer secret-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        t: 'C2C_MESSAGE_CREATE',
+        d: { id: 'msg-unk', content: '/modle 4h', author: { user_openid: 'U_SER' } },
+      }),
+    });
+    assert.equal(rUnknown.status, 202);
+    await new Promise(r => setTimeout(r, 30));
+    assert.ok(sentTexts.some(t => t.includes('未识别的指令') && t.includes('/help')));
+    assert.equal(dispatchedTexts.length, 0);
+
+    // 2. Two rapid messages (pure quote + follow-up text): serialized dispatch order + queued notice + deferred autoSettleThread
+    const p1 = fetch(`${baseUrl}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer secret-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        t: 'C2C_MESSAGE_CREATE',
+        d: { id: 'msg-q1', content: '', quote: { text: '纯引用第一条' }, author: { user_openid: 'U_SER' } },
+      }),
+    });
+    await new Promise(r => setTimeout(r, 5));
+    const p2 = fetch(`${baseUrl}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer secret-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        t: 'C2C_MESSAGE_CREATE',
+        d: { id: 'msg-q2', content: '第二条文本', author: { user_openid: 'U_SER' } },
+      }),
+    });
+    await Promise.all([p1, p2]);
+
+    for (let i = 0; i < 40 && dispatchedTexts.length < 2; i++) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.deepEqual(dispatchedTexts, ['[引用消息] 纯引用第一条', '第二条文本']);
+    assert.ok(sentTexts.some(t => t.includes('已加入队列，等待当前任务完成')));
+
+    // Finishing run 1 while run 2 is still active must NOT trigger autoSettleThread yet
+    releaseRun1();
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(settleCount, 0);
+
+    // Finishing run 2 brings active count to 0 -> triggers autoSettleThread once
+    releaseRun2();
+    for (let i = 0; i < 40 && settleCount === 0; i++) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.equal(settleCount, 1);
+  } finally {
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('rotateLogFileIfNeeded rotates >maxBytes keeping .1/.2 and cleanupStaleStateFiles removes >7d files', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-maint-'));
+  try {
+    const logPath = join(dir, 'bridge.log');
+    await writeFile(logPath, 'A'.repeat(200));
+    assert.equal(rotateLogFileIfNeeded(logPath, 500), false);
+    assert.equal(rotateLogFileIfNeeded(logPath, 100), true);
+    assert.ok(existsSync(`${logPath}.1`));
+    await writeFile(logPath, 'B'.repeat(200));
+    assert.equal(rotateLogFileIfNeeded(logPath, 100), true);
+    assert.ok(existsSync(`${logPath}.1`));
+    assert.ok(existsSync(`${logPath}.2`));
+
+    const oldRec = join(dir, 'old.received');
+    const oldDel = join(dir, 'old.delivered');
+    const oldRun = join(dir, 'old.run.json');
+    const freshRec = join(dir, 'fresh.received');
+    const keepOther = join(dir, 'keep.txt');
+    await Promise.all([
+      writeFile(oldRec, ''),
+      writeFile(oldDel, '1'),
+      writeFile(oldRun, '{}'),
+      writeFile(freshRec, ''),
+      writeFile(keepOther, 'x'),
+    ]);
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60_000);
+    await Promise.all([
+      utimes(oldRec, eightDaysAgo, eightDaysAgo),
+      utimes(oldDel, eightDaysAgo, eightDaysAgo),
+      utimes(oldRun, eightDaysAgo, eightDaysAgo),
+      utimes(keepOther, eightDaysAgo, eightDaysAgo),
+    ]);
+
+    const removed = await cleanupStaleStateFiles(dir);
+    assert.equal(removed, 3);
+    assert.equal(existsSync(oldRec), false);
+    assert.equal(existsSync(oldDel), false);
+    assert.equal(existsSync(oldRun), false);
+    assert.equal(existsSync(freshRec), true);
+    assert.equal(existsSync(keepOther), true);
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

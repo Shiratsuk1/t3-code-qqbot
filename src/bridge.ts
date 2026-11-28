@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
-import { appendFileSync } from 'node:fs';
-import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { appendFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { extname, join, resolve } from 'node:path';
@@ -43,6 +43,7 @@ export { formatQQApiError };
 import { migrateLegacyWindowsServiceTask } from './service.ts';
 import {
   createSlashCommandHandler,
+  extractUnknownSlashCommand,
   parseSlashCommand,
   readActiveThreadOverride,
   writeActiveThreadOverride,
@@ -168,13 +169,255 @@ export function formatUserFacingBridgeError(
     return '当前绑定的本地工作区尚未在 T3 Code 中注册，请先在 T3 Code 中打开该项目。';
   }
   if (/ECONNREFUSED|ECONNRESET|ETIMEDOUT|fetch failed|T3 closed the delivery connection|T3 CLI \(/i.test(raw)) {
-    const origin = config?.t3.origin ?? '本地 T3 Code';
+    const rawOrigin = config?.t3.origin ?? '本地 T3 Code';
+    const origin = rawOrigin.replace(/^https?:\/\//i, '');
     return `无法连接本地 T3 Code 服务（${origin}），请确认 T3 Code 正在运行后重试。`;
   }
   if (/T3 MCP tool rejected|T3 native attachment upload HTTP/i.test(raw)) {
     return `T3 Code 拒绝接收本次附件或请求：${raw.slice(0, 180)}`;
   }
   return 'T3 Code 暂时无法处理这条消息，请检查本地 T3 服务与日志。';
+}
+
+type ActiveFence = {
+  char: '`' | '~';
+  len: number;
+  openingLine: string;
+  closingLine: string;
+};
+
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/;
+const DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024;
+const DEFAULT_STATE_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+const STARTUP_RECOVER_WINDOW_MS = 24 * 60 * 60_000;
+const DEFAULT_SLOW_TASK_NOTICE_MS = 20_000;
+
+function charLen(text: string): number {
+  return Array.from(text).length;
+}
+
+function advanceFenceState(line: string, current: ActiveFence | null): ActiveFence | null {
+  const clean = line.endsWith('\r') ? line.slice(0, -1) : line;
+  if (current) {
+    const closeMatch = FENCE_CLOSE_RE.exec(clean);
+    if (closeMatch && closeMatch[1][0] === current.char && closeMatch[1].length >= current.len) {
+      return null;
+    }
+    return current;
+  }
+  const openMatch = FENCE_OPEN_RE.exec(clean);
+  if (openMatch) {
+    const ch = openMatch[1][0] as '`' | '~';
+    const info = openMatch[2];
+    if (ch === '~' || !info.includes('`')) {
+      return {
+        char: ch,
+        len: openMatch[1].length,
+        openingLine: clean,
+        closingLine: ch.repeat(openMatch[1].length),
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Splits outbound Markdown text into chunks of at most `maxChars` Unicode code points,
+ * preferring paragraph/line boundaries and automatically closing & reopening fenced
+ * code blocks across chunk boundaries.
+ */
+export function splitMarkdownChunks(text: string, maxChars: number): string[] {
+  if (!text) return [];
+  if (maxChars <= 0 || charLen(text) <= maxChars) return [text];
+
+  const lines = text.split('\n');
+  const chunks: string[] = [];
+  let openFence: ActiveFence | null = null;
+  let i = 0;
+
+  while (i < lines.length) {
+    const chunkLines: string[] = [];
+    const fenceAfterLine: (ActiveFence | null)[] = [];
+    let chunkLen = 0;
+    let chunkFence: ActiveFence | null = openFence;
+    let hasBodyLine = false;
+    const chunkStartIdx = i;
+
+    if (openFence) {
+      const headerLen = charLen(openFence.openingLine);
+      const closeLen = charLen(openFence.closingLine);
+      if (headerLen + 1 + 1 + closeLen <= maxChars) {
+        chunkLines.push(openFence.openingLine);
+        fenceAfterLine.push(openFence);
+        chunkLen = headerLen;
+      } else {
+        chunkFence = null;
+        openFence = null;
+      }
+    }
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const nextFence = advanceFenceState(line, chunkFence);
+      const sepLen = chunkLines.length > 0 ? 1 : 0;
+      const lineLen = charLen(line);
+      const closeReserve = nextFence ? 1 + charLen(nextFence.closingLine) : 0;
+
+      if (chunkLen + sepLen + lineLen + closeReserve <= maxChars) {
+        // Avoid opening a brand-new fence at the very end of a chunk if not even its first body line fits
+        if (chunkFence === null && nextFence !== null && hasBodyLine && i + 1 < lines.length) {
+          const peekLine = lines[i + 1];
+          const peekFence = advanceFenceState(peekLine, nextFence);
+          const peekCloseReserve = peekFence ? 1 + charLen(peekFence.closingLine) : 0;
+          if (chunkLen + sepLen + lineLen + 1 + charLen(peekLine) + peekCloseReserve > maxChars) {
+            break;
+          }
+        }
+        chunkLines.push(line);
+        fenceAfterLine.push(nextFence);
+        chunkLen += sepLen + lineLen;
+        chunkFence = nextFence;
+        hasBodyLine = true;
+        i++;
+        continue;
+      }
+
+      if (hasBodyLine) {
+        // When splitting outside a code fence, prefer breaking cleanly at a paragraph blank line
+        if (chunkFence === null && openFence === null) {
+          const minChunkLen = Math.floor(maxChars * 0.3);
+          for (let k = chunkLines.length - 1; k > 0; k--) {
+            if (chunkLines[k].trim() === '' && fenceAfterLine[k] === null) {
+              const candidate = chunkLines.slice(0, k).join('\n');
+              if (charLen(candidate) >= minChunkLen) {
+                chunkLines.length = k;
+                i = chunkStartIdx + k + 1;
+                while (i < lines.length && lines[i].trim() === '') i++;
+                break;
+              }
+            }
+          }
+        }
+        if (chunkFence !== null) {
+          chunkLines.push(chunkFence.closingLine);
+        }
+        break;
+      }
+
+      // Single line itself exceeds remaining budget -> split by Unicode code points
+      const prefixLen = chunkLines.length > 0 ? chunkLen + 1 : 0;
+      const suffixLen = nextFence ? 1 + charLen(nextFence.closingLine) : 0;
+      let budget = maxChars - prefixLen - suffixLen;
+      if (budget <= 0) {
+        chunkLines.length = 0;
+        fenceAfterLine.length = 0;
+        chunkLen = 0;
+        chunkFence = null;
+        openFence = null;
+        budget = maxChars;
+      }
+      const lineChars = Array.from(line);
+      const take = lineChars.slice(0, budget).join('');
+      const rest = lineChars.slice(budget).join('');
+      chunkLines.push(take);
+      lines[i] = rest;
+      chunkFence = nextFence;
+      if (chunkFence !== null) {
+        chunkLines.push(chunkFence.closingLine);
+      }
+      break;
+    }
+
+    openFence = chunkFence;
+    const chunk = chunkLines.join('\n');
+    if (chunk) chunks.push(chunk);
+  }
+
+  return chunks;
+}
+
+function sanitizeOutboundWithFallback(
+  text: string,
+  options?: { streaming?: boolean; stripAllMarkdownLinks?: boolean },
+): string {
+  const sanitized = sanitizeOutboundQQText(text, options);
+  if (!sanitized.trim() && text.trim()) {
+    return '「内部链接」';
+  }
+  return sanitized;
+}
+
+function stripMarkdownFormatting(text: string): string {
+  const noLinks = sanitizeOutboundQQText(text, { stripAllMarkdownLinks: true });
+  return noLinks
+    .replace(/^[ ]{0,3}(?:`{3,}|~{3,})[^\n]*$/gm, '')
+    .replace(/^[ ]{0,3}#{1,6}[ \t]+/gm, '')
+    .replace(/^[ ]{0,3}>[ \t]?/gm, '')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/__([^_\n]+)__/g, '$1')
+    .replace(/~~([^~\n]+)~~/g, '$1')
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function isExpiredPassiveReplyError(error: unknown): boolean {
+  const formatted = formatQQApiError(error);
+  return /40034005|40054005|304023|msg_id.*(?:expired|invalid)|passive.*(?:expired|timeout)|已过期/i.test(
+    formatted,
+  );
+}
+
+export function rotateLogFileIfNeeded(logPath: string, maxBytes = DEFAULT_LOG_MAX_BYTES): boolean {
+  try {
+    const info = statSync(logPath);
+    if (info.size < maxBytes) return false;
+    try {
+      unlinkSync(`${logPath}.2`);
+    } catch {
+      // ignore ENOENT
+    }
+    try {
+      renameSync(`${logPath}.1`, `${logPath}.2`);
+    } catch {
+      // ignore ENOENT
+    }
+    renameSync(logPath, `${logPath}.1`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function cleanupStaleStateFiles(
+  stateDir: string,
+  maxAgeMs = DEFAULT_STATE_MAX_AGE_MS,
+): Promise<number> {
+  let removed = 0;
+  const now = Date.now();
+  let entries: string[];
+  try {
+    entries = await readdir(stateDir);
+  } catch {
+    return 0;
+  }
+  for (const name of entries) {
+    if (!name.endsWith('.received') && !name.endsWith('.delivered') && !name.endsWith('.run.json')) {
+      continue;
+    }
+    const filePath = join(stateDir, name);
+    try {
+      const info = await stat(filePath);
+      if (info.isFile() && now - info.mtimeMs > maxAgeMs) {
+        await unlink(filePath);
+        removed++;
+      }
+    } catch {
+      // ignore races or transient errors
+    }
+  }
+  return removed;
 }
 
 function isT3AttachmentValidationRejection(error: unknown): boolean {
@@ -320,12 +563,19 @@ export async function createBridgeRuntime(
   options: {
     listen?: boolean;
     attachFileLogger?: boolean;
+    autoRecoverOnStartup?: boolean;
+    slowTaskNoticeMs?: number;
+    logMaxBytes?: number;
+    stateMaxAgeMs?: number;
     onAccepted?: (event: InboundEvent, target: Target, binding: ResolvedBinding, scope: string) => Promise<void>;
     checkT3Health?: () => Promise<boolean>;
     onRestartRequested?: () => void;
     sendText?: (reply: ReplyAddress, text: string) => Promise<{ id?: string }>;
     sendC2CStreamMessage?: MessageApi['sendC2CStreamMessage'];
     readReplyImpl?: typeof readReply;
+    dispatchMessageImpl?: typeof dispatchMessage;
+    settleThreadImpl?: typeof settleNativeThread;
+    observerImpl?: Observer;
     withReadSession?: <T>(fn: (token: string) => Promise<T>) => Promise<T>;
   } = {},
 ): Promise<BridgeRuntime> {
@@ -336,11 +586,18 @@ export async function createBridgeRuntime(
   const originalConsole: Partial<Record<'info' | 'warn' | 'error', (...args: unknown[]) => void>> = {};
   if (options.attachFileLogger !== false) {
     const logPath = join(root, 'bridge.log');
+    const logMaxBytes = options.logMaxBytes ?? DEFAULT_LOG_MAX_BYTES;
+    let writesSinceRotateCheck = 0;
+    rotateLogFileIfNeeded(logPath, logMaxBytes);
     for (const level of ['info', 'warn', 'error'] as const) {
       const original = console[level].bind(console);
       originalConsole[level] = console[level];
       console[level] = (...parts: unknown[]) => {
         try {
+          if (++writesSinceRotateCheck >= 50) {
+            writesSinceRotateCheck = 0;
+            rotateLogFileIfNeeded(logPath, logMaxBytes);
+          }
           appendFileSync(
             logPath,
             `${new Date().toISOString()} [${level.toUpperCase()}] ${parts.map(String).join(' ')}\n`,
@@ -358,26 +615,51 @@ export async function createBridgeRuntime(
   const qq = new QQBot({ appId: credentials.appId, appSecret: credentials.appSecret });
   const sendText = options.sendText ?? ((target: ReplyAddress, text: string) => qq.sendText(target, text));
   const readReplyFn = options.readReplyImpl ?? readReply;
+  const dispatchMessageFn = options.dispatchMessageImpl ?? dispatchMessage;
+  const settleThreadFn = options.settleThreadImpl ?? settleNativeThread;
+  const slowTaskNoticeMs = options.slowTaskNoticeMs ?? DEFAULT_SLOW_TASK_NOTICE_MS;
   const streamClient = new ApiClient({ defaultTimeoutMs: 10_000 });
   const sharedTokenManager = (qq as unknown as { tokenManager: unknown }).tokenManager;
   const t3Cli = new T3Cli(config.t3);
-  const observer = new Observer(
-    config.t3.origin,
-    () =>
-      t3Cli.issueSession({
-        scopes: ['orchestration:read', 'orchestration:operate'],
-        subject: 'mcp-client',
-        ttl: '1h',
-        label: 'T3 QQBot observer',
-      }),
-    sessionId => t3Cli.revokeSession(sessionId),
-  );
+  const observer =
+    options.observerImpl ??
+    new Observer(
+      config.t3.origin,
+      () =>
+        t3Cli.issueSession({
+          scopes: ['orchestration:read', 'orchestration:operate'],
+          subject: 'mcp-client',
+          ttl: '1h',
+          label: 'T3 QQBot observer',
+        }),
+      sessionId => t3Cli.revokeSession(sessionId),
+    );
 
   const expectedAuthDigest = digestBuffer(`Bearer ${credentials.bridgeSecret}`);
   const threadLocks = new Map<string, Promise<string>>();
   const recentThreadsCache = new Map<string, ThreadListRow[]>();
+  const recentTasksCache = new Map<string, string[]>();
+  const scopeDispatchQueues = new Map<string, Promise<void>>();
+  const activeRunsByThread = new Map<string, number>();
+  const activeObservedRuns = new Set<string>();
   const timing = (stage: string, key: string, runId: string, ...details: (string | number)[]) =>
     console.info('QQ_T3_TIMING', stage, key, runId, Date.now(), ...details);
+
+  function enqueueScopeDispatch<T>(scopeHash: string, fn: () => Promise<T>): Promise<T> {
+    const prev = scopeDispatchQueues.get(scopeHash) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    scopeDispatchQueues.set(scopeHash, tail);
+    void tail.finally(() => {
+      if (scopeDispatchQueues.get(scopeHash) === tail) {
+        scopeDispatchQueues.delete(scopeHash);
+      }
+    });
+    return run;
+  }
 
   async function resolveThreadForBinding(binding: ResolvedBinding, scope: string): Promise<string> {
     // Prefer runtime thread override created by /new, /use, or /rewind
@@ -408,8 +690,7 @@ export async function createBridgeRuntime(
         const caps = await observer.call<{
           providers: { providerInstanceId: string; canRunChildTask?: boolean; models: { id: string }[] }[];
         }>('orchestrator_capabilities', {});
-        const firstProv =
-          caps.providers.find(p => p.models.length > 0 && p.canRunChildTask !== false) ?? caps.providers[0];
+        const firstProv = caps.providers.find(p => p.models.length > 0) ?? caps.providers[0];
         const firstModel = firstProv?.models[0]?.id;
         if (!firstProv || !firstModel) {
           throw new Error('T3 Code has no enabled provider model available to auto-create a thread');
@@ -443,11 +724,18 @@ export async function createBridgeRuntime(
   }
 
   async function sendChunkedReply(reply: ReplyAddress, text: string): Promise<void> {
-    const sanitized = sanitizeOutboundQQText(text);
-    const chars = Array.from(sanitized);
-    const maxChars = config.bridge.maxMessageChars;
-    for (let offset = 0; offset < chars.length; offset += maxChars) {
-      await sendText(reply, chars.slice(offset, offset + maxChars).join(''));
+    const sanitized = sanitizeOutboundWithFallback(text);
+    const chunks = splitMarkdownChunks(sanitized, config.bridge.maxMessageChars);
+    for (const chunk of chunks) {
+      await sendText(reply, chunk);
+    }
+  }
+
+  async function sendNoticeSafe(reply: ReplyAddress, text: string, contextLabel: string, key: string): Promise<void> {
+    try {
+      await sendChunkedReply(reply, text);
+    } catch (error) {
+      console.warn(`QQ notice delivery failed (${contextLabel})`, key, formatQQApiError(error));
     }
   }
 
@@ -457,6 +745,7 @@ export async function createBridgeRuntime(
       observer,
       stateDir: root,
       recentThreadsCache,
+      recentTasksCache,
       sendReply: text => sendChunkedReply(reply, text),
       resolveActiveThread: (binding, scope) => resolveThreadForBinding(binding, scope),
       setActiveThreadOverride: async (binding, nextThreadId) => {
@@ -524,18 +813,19 @@ export async function createBridgeRuntime(
             const item = (await observer.read(threadId, 'activity', itemId)).items.find(v => v.itemId === itemId);
             if (!item || item.type !== 'subagent' || item.runId !== runId) return '';
             if (TERMINAL_RUN_STATUSES.has(item.status)) {
-              const summary = sanitizeOutboundQQText(
+              const summary = sanitizeOutboundWithFallback(
                 `${item.title ?? '后台任务'} · ${item.status}\n${item.text?.trim() ?? ''}`.trim(),
               );
-              const target = config.bridge.proactiveBackgroundReports
-                ? { scope: reply.scope, targetId: reply.targetId }
-                : reply;
-              const chars = Array.from(summary);
-              const maxChars = config.bridge.maxMessageChars;
-              for (let offset = 0; offset < chars.length; offset += maxChars) {
-                const chunk = chars.slice(offset, offset + maxChars).join('');
+              const target = (
+                config.bridge.proactiveBackgroundReports
+                  ? { scope: reply.scope, targetId: reply.targetId }
+                  : reply
+              ) as ReplyAddress;
+              const chunks = splitMarkdownChunks(summary, config.bridge.maxMessageChars);
+              for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
+                const chunk = chunks[chunkIndex];
                 let delivered = false;
-                if (offset === 0 && reply.scope === 'c2c' && config.bridge.enableStreaming && reply.msgId) {
+                if (chunkIndex === 0 && reply.scope === 'c2c' && config.bridge.enableStreaming && reply.msgId) {
                   const bgApi = new ReplyStreamApi(
                     streamClient,
                     sharedTokenManager,
@@ -576,7 +866,7 @@ export async function createBridgeRuntime(
                   }
                 }
                 if (!delivered) {
-                  await qq.sendText(target, chunk);
+                  await sendText(target, chunk);
                 }
               }
               await writeFile(receipt, '1', { mode: 0o600 });
@@ -613,6 +903,13 @@ export async function createBridgeRuntime(
     live = true,
     emptyCompletedNotice?: string,
   ): Promise<void> {
+    if (activeObservedRuns.has(runId)) {
+      console.info('Skipping duplicate concurrent observation for run', runId);
+      return;
+    }
+    activeObservedRuns.add(runId);
+    activeRunsByThread.set(threadId, (activeRunsByThread.get(threadId) ?? 0) + 1);
+
     const maxChars = config.bridge.maxMessageChars;
     const streams = new Map<
       string,
@@ -626,8 +923,104 @@ export async function createBridgeRuntime(
       }
     >();
     const observedItems = new Set<string>();
+    let slowNoticeTimer: NodeJS.Timeout | undefined;
+    let slowNoticeSent = false;
+
+    const clearSlowNoticeTimer = () => {
+      if (slowNoticeTimer) {
+        clearTimeout(slowNoticeTimer);
+        slowNoticeTimer = undefined;
+      }
+    };
+
+    const sendPlainWithRecoveryFallback = async (content: string): Promise<{ id?: string }> => {
+      try {
+        return await sendText(reply, content);
+      } catch (error) {
+        if (!live && isExpiredPassiveReplyError(error)) {
+          if (config.bridge.proactiveBackgroundReports) {
+            console.warn('QQ 被动回复 msg_id 已过期，自动降级为主动推送', key, runId);
+            const proactiveTarget = { scope: reply.scope, targetId: reply.targetId } as unknown as ReplyAddress;
+            return await sendText(proactiveTarget, content);
+          }
+          console.warn(
+            'QQ 被动回复 msg_id 已过期，且未开启 proactiveBackgroundReports，无法自动降级为主动推送',
+            key,
+            runId,
+            formatQQApiError(error),
+          );
+        }
+        throw error;
+      }
+    };
+
+    const sendNoticeWithRecoveryFallback = async (text: string, contextLabel: string): Promise<void> => {
+      const sanitized = sanitizeOutboundWithFallback(text);
+      const chunks = splitMarkdownChunks(sanitized, maxChars);
+      for (const chunk of chunks) {
+        try {
+          await sendPlainWithRecoveryFallback(chunk);
+        } catch (error) {
+          console.warn(`QQ notice delivery failed (${contextLabel})`, key, formatQQApiError(error));
+        }
+      }
+    };
+
+    const createStreamEntry = (itemId: string) => {
+      const api = new ReplyStreamApi(
+        streamClient,
+        sharedTokenManager,
+        key,
+        runId,
+        itemId,
+        timing,
+        options.sendC2CStreamMessage,
+      );
+      const session = new StreamSession(api, {
+        openid: reply.targetId,
+        msgId: reply.msgId,
+        creds: { appId: credentials.appId, clientSecret: credentials.appSecret },
+        logger: {
+          info: () => {},
+          error: (message: string, ...args: unknown[]) => {
+            const current = streams.get(itemId);
+            const extra = args.length > 0 ? ' ' + args.map(arg => formatQQApiError(arg)).join(' ') : '';
+            const apiDetail = current?.api.lastError ? ` (${formatQQApiError(current.api.lastError)})` : '';
+            const detail = `${message}${extra}${apiDetail}`.trim();
+            if (current && !current.finishing && !current.api.hasLiveBubble) {
+              current.failedBeforeLive = true;
+              current.session.cancel();
+              console.warn(
+                'QQ streaming unavailable before first frame, falling back to normal text',
+                key,
+                runId,
+                detail,
+              );
+              return;
+            }
+            if (current) {
+              const dedupKey = `${current.finishing ? 'finishing' : 'live'}:${detail}`;
+              if (current.loggedErrorKeys.has(dedupKey) || current.loggedErrorKeys.size >= 32) return;
+              current.loggedErrorKeys.add(dedupKey);
+            }
+            console.warn('QQ stream error', key, runId, detail);
+          },
+        },
+      });
+      const entry = {
+        session,
+        api,
+        failedBeforeLive: false,
+        finishing: false,
+        lastQueued: '',
+        loggedErrorKeys: new Set<string>(),
+      };
+      streams.set(itemId, entry);
+      return entry;
+    };
 
     const markFirstText = (item: { id: string; text: string; updatedAt: string }) => {
+      clearSlowNoticeTimer();
       if (!live || observedItems.has(item.id)) return;
       observedItems.add(item.id);
       timing('first_text', key, runId, item.id, Date.parse(item.updatedAt), Array.from(item.text).length);
@@ -638,59 +1031,23 @@ export async function createBridgeRuntime(
       if (reply.scope !== 'c2c' || !live || !config.bridge.enableStreaming) return;
       let stream = streams.get(item.id);
       if (!stream) {
-        const api = new ReplyStreamApi(
-          streamClient,
-          sharedTokenManager,
-          key,
-          runId,
-          item.id,
-          timing,
-          options.sendC2CStreamMessage,
-        );
-        const session = new StreamSession(api, {
-          openid: reply.targetId,
-          msgId: reply.msgId,
-          creds: { appId: credentials.appId, clientSecret: credentials.appSecret },
-          logger: {
-            info: () => {},
-            error: (message: string, ...args: unknown[]) => {
-              const current = streams.get(item.id);
-              const extra = args.length > 0 ? ' ' + args.map(arg => formatQQApiError(arg)).join(' ') : '';
-              const apiDetail = current?.api.lastError ? ` (${formatQQApiError(current.api.lastError)})` : '';
-              const detail = `${message}${extra}${apiDetail}`.trim();
-              if (current && !current.finishing && !current.api.hasLiveBubble) {
-                current.failedBeforeLive = true;
-                current.session.cancel();
-                console.warn(
-                  'QQ streaming unavailable before first frame, falling back to normal text',
-                  key,
-                  runId,
-                  detail,
-                );
-                return;
-              }
-              if (current) {
-                const dedupKey = `${current.finishing ? 'finishing' : 'live'}:${detail}`;
-                if (current.loggedErrorKeys.has(dedupKey) || current.loggedErrorKeys.size >= 32) return;
-                current.loggedErrorKeys.add(dedupKey);
-              }
-              console.warn('QQ stream error', key, runId, detail);
-            },
-          },
-        });
-        stream = {
-          session,
-          api,
-          failedBeforeLive: false,
-          finishing: false,
-          lastQueued: '',
-          loggedErrorKeys: new Set<string>(),
-        };
-        streams.set(item.id, stream);
+        stream = createStreamEntry(item.id);
       }
       if (!stream.failedBeforeLive) {
         const sanitized = sanitizeOutboundQQText(item.text, { streaming: true });
-        const clipped = Array.from(sanitized).slice(0, maxChars).join('');
+        const sanitizedChars = Array.from(sanitized);
+        let clipped: string;
+        if (sanitizedChars.length > maxChars) {
+          const overflowNotice = '\n\n…（内容较长，继续生成中）';
+          const noticeLen = Array.from(overflowNotice).length;
+          if (maxChars > noticeLen) {
+            clipped = sanitizedChars.slice(0, maxChars - noticeLen).join('') + overflowNotice;
+          } else {
+            clipped = sanitizedChars.slice(0, maxChars).join('');
+          }
+        } else {
+          clipped = sanitized;
+        }
         if (clipped && clipped !== stream.lastQueued) {
           stream.lastQueued = clipped;
           void stream.session.update(clipped).catch(() => {});
@@ -698,17 +1055,44 @@ export async function createBridgeRuntime(
       }
     };
 
+    const sendRecoveryDoneFrame = async (
+      stream: { session: StreamSession; api: ReplyStreamApi },
+      internal: StreamSessionInternal,
+      candidateText: string,
+    ): Promise<{ id?: string } | undefined> => {
+      const streamMsgId = internal.streamMsgId ?? stream.api.streamMsgId;
+      const msgSeq = internal.msgSeq ?? stream.api.lastMsgSeq;
+      if (!streamMsgId || msgSeq === null || msgSeq === undefined) return undefined;
+      const recoveryIndex =
+        typeof internal.index === 'number' ? internal.index++ : (stream.api.lastIndex ?? 0) + 1;
+      return await stream.api.sendC2CStreamMessage(
+        { appId: credentials.appId, clientSecret: credentials.appSecret },
+        reply.targetId,
+        {
+          input_mode: StreamInputMode.REPLACE,
+          input_state: StreamInputState.DONE,
+          content_type: StreamContentType.MARKDOWN,
+          content_raw: candidateText,
+          event_id: internal.eventId ?? reply.msgId,
+          msg_id: reply.msgId,
+          msg_seq: msgSeq,
+          index: recoveryIndex,
+          stream_msg_id: streamMsgId,
+        },
+      );
+    };
+
     const sendMessage = async (item: { id: string; text: string; updatedAt: string }) => {
       markFirstText(item);
       if (live) timing('text_completed', key, runId, item.id, Date.parse(item.updatedAt));
-      const sanitizedText = sanitizeOutboundQQText(item.text);
-      const chars = Array.from(sanitizedText);
+      const sanitizedText = sanitizeOutboundWithFallback(item.text);
+      const chunks = splitMarkdownChunks(sanitizedText, maxChars);
       const sendStarted = Date.now();
       let sentCount = 0;
       const stream = streams.get(item.id);
 
-      for (let offset = 0; offset < chars.length; offset += maxChars) {
-        const receipt = join(root, digest(`${runId}\0${item.id}\0${offset}`) + '.delivered');
+      for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
+        const receipt = join(root, digest(`${runId}\0${item.id}\0${chunkIndex}`) + '.delivered');
         const alreadySent = await readFile(receipt).then(
           () => true,
           error => {
@@ -718,9 +1102,9 @@ export async function createBridgeRuntime(
         );
         if (alreadySent) continue;
 
-        const content = chars.slice(offset, offset + maxChars).join('');
+        const content = chunks[chunkIndex];
         let sent: { id?: string } | undefined;
-        if (offset === 0 && stream && !stream.failedBeforeLive) {
+        if (chunkIndex === 0 && stream && !stream.failedBeforeLive) {
           const internal = stream.session as unknown as StreamSessionInternal;
           // If the initial frame (index=0) is still in flight, wait for it while `finishing` is false
           // so an initial-frame failure marks `failedBeforeLive` cleanly instead of firing a doomed index=1 DONE frame.
@@ -739,47 +1123,64 @@ export async function createBridgeRuntime(
             } catch (error) {
               console.warn('QQ stream completion failed', key, runId, formatQQApiError(error));
               if (stream.api.hasLiveBubble) {
-                const strippedContent = sanitizeOutboundQQText(content, { stripAllMarkdownLinks: true });
-                if (strippedContent && strippedContent !== content) {
-                  const streamMsgId = internal.streamMsgId ?? stream.api.streamMsgId;
-                  const msgSeq = internal.msgSeq ?? stream.api.lastMsgSeq;
-                  if (streamMsgId && msgSeq !== null && msgSeq !== undefined) {
-                    try {
-                      const recoveryIndex =
-                        typeof internal.index === 'number'
-                          ? internal.index++
-                          : (stream.api.lastIndex ?? 0) + 1;
-                      const recovered = await stream.api.sendC2CStreamMessage(
-                        { appId: credentials.appId, clientSecret: credentials.appSecret },
-                        reply.targetId,
-                        {
-                          input_mode: StreamInputMode.REPLACE,
-                          input_state: StreamInputState.DONE,
-                          content_type: StreamContentType.MARKDOWN,
-                          content_raw: strippedContent,
-                          event_id: internal.eventId ?? reply.msgId,
-                          msg_id: reply.msgId,
-                          msg_seq: msgSeq,
-                          index: recoveryIndex,
-                          stream_msg_id: streamMsgId,
-                        },
+                // Recovery 1: strip all Markdown links (fixes QQ unwhitelisted URL rejection)
+                const strippedLinks = sanitizeOutboundQQText(content, { stripAllMarkdownLinks: true });
+                if (strippedLinks && strippedLinks !== content) {
+                  try {
+                    const recovered = await sendRecoveryDoneFrame(stream, internal, strippedLinks);
+                    if (recovered?.id) {
+                      sent = recovered;
+                      console.info(
+                        'QQ stream recovery DONE frame succeeded with stripped Markdown links',
+                        key,
+                        runId,
                       );
+                    }
+                  } catch (recoveryError) {
+                    console.warn(
+                      'QQ stream recovery DONE frame failed, trying plain fallback',
+                      key,
+                      runId,
+                      formatQQApiError(recoveryError),
+                    );
+                  }
+                }
+                // Recovery 2: strip Markdown formatting to plain text inside existing live bubble
+                if (!sent?.id) {
+                  const plainCandidate = stripMarkdownFormatting(content);
+                  if (plainCandidate && plainCandidate !== content && plainCandidate !== strippedLinks) {
+                    try {
+                      const recovered = await sendRecoveryDoneFrame(stream, internal, plainCandidate);
                       if (recovered?.id) {
                         sent = recovered;
                         console.info(
-                          'QQ stream recovery DONE frame succeeded with stripped Markdown links',
+                          'QQ stream recovery DONE frame succeeded with stripped Markdown formatting',
                           key,
                           runId,
                         );
                       }
-                    } catch (recoveryError) {
+                    } catch (plainErr) {
                       console.warn(
-                        'QQ stream recovery DONE frame failed, falling back to normal text',
+                        'QQ stream plain Markdown recovery DONE failed',
                         key,
                         runId,
-                        formatQQApiError(recoveryError),
+                        formatQQApiError(plainErr),
                       );
                     }
+                  }
+                }
+                // Recovery 3: send minimal closing DONE frame to close orphan spinning bubble before falling back to sendText
+                if (!sent?.id) {
+                  try {
+                    await sendRecoveryDoneFrame(stream, internal, '（完整回复请见下方消息）');
+                    console.info('QQ stream orphan bubble closed cleanly before plain text fallback', key, runId);
+                  } catch (closeErr) {
+                    console.warn(
+                      'QQ stream orphan bubble close DONE failed',
+                      key,
+                      runId,
+                      formatQQApiError(closeErr),
+                    );
                   }
                 }
               }
@@ -788,8 +1189,36 @@ export async function createBridgeRuntime(
               }
             }
           }
+        } else if (
+          chunkIndex === 0 &&
+          !stream &&
+          chunks.length === 1 &&
+          reply.scope === 'c2c' &&
+          live &&
+          config.bridge.enableStreaming
+        ) {
+          // Fast terminal response that skipped onUpdate: attempt single-frame DONE stream for unified Markdown rendering
+          const singleStream = createStreamEntry(item.id);
+          singleStream.finishing = true;
+          const internal = singleStream.session as unknown as StreamSessionInternal;
+          internal.pendingText = content;
+          try {
+            const singleRes = await singleStream.session.complete();
+            if (singleRes?.id) {
+              sent = singleRes;
+            }
+          } catch (singleErr) {
+            console.warn(
+              'QQ single-frame stream failed, falling back to normal text',
+              key,
+              runId,
+              formatQQApiError(singleErr),
+            );
+          } finally {
+            singleStream.session.cancel();
+          }
         }
-        sent = sent?.id ? sent : await sendText(reply, content);
+        sent = sent?.id ? sent : await sendPlainWithRecoveryFallback(content);
         if (!sent?.id) throw new Error('QQ did not confirm the text reply');
         await writeFile(receipt, sent.id, { mode: 0o600 });
         sentCount++;
@@ -801,7 +1230,7 @@ export async function createBridgeRuntime(
           key,
           runId,
           'chars',
-          chars.length,
+          charLen(sanitizedText),
           'QQ request ms',
           Date.now() - sendStarted,
           'last T3 body to QQ ms',
@@ -815,55 +1244,91 @@ export async function createBridgeRuntime(
       (<T>(fn: (token: string) => Promise<T>) =>
         t3Cli.withSession({ scopes: ['orchestration:read'], ttl: '45m', label: 'T3 QQBot reply' }, fn));
 
-    const result = await withReadSession(token =>
-      readReplyFn(config.t3.origin, token, threadId, runId, {
-        afterSequence: sequence,
-        signal: shutdownController.signal,
-        onMessage: async item => {
-          try {
-            await sendMessage(item);
-          } catch (error) {
-            console.error(
-              'QQ reply delivery failed',
-              key,
-              runId,
-              formatQQApiError(error),
-            );
-            throw error;
-          }
-        },
-        onUpdate: updateStream,
-        onTerminal: run => {
-          if (live) timing('run_terminal', key, runId, run.status, run.completedAt ?? '-');
-        },
-      }),
-    ).finally(() => {
-      for (const stream of streams.values()) stream.session.cancel();
-    });
+    if (live && slowTaskNoticeMs > 0) {
+      slowNoticeTimer = setTimeout(() => {
+        slowNoticeTimer = undefined;
+        if (slowNoticeSent || observedItems.size > 0 || shutdownController.signal.aborted) return;
+        const hasAnyLiveBubble = [...streams.values()].some(s => s.api.hasLiveBubble);
+        if (hasAnyLiveBubble) return;
+        slowNoticeSent = true;
+        void sendNoticeSafe(reply, '任务处理中，请稍候…', 'slow-task-progress', key);
+      }, slowTaskNoticeMs);
+      slowNoticeTimer.unref?.();
+    }
 
-    if (!result.body) {
-      console.info('T3 finished without a text reply', key, runId, result.status);
-      if (result.status !== 'completed') {
-        const statusText = result.status === 'interrupted' ? '已中断' : `状态：${result.status}`;
-        await sendText(reply, `T3 Code 本轮任务未完成（${statusText}），请在 T3 Code 中查看详情。`).catch(
-          () => {},
-        );
-      } else if (emptyCompletedNotice) {
-        await sendText(reply, emptyCompletedNotice).catch(() => {});
+    let shouldAutoSettle = false;
+    try {
+      const result = await withReadSession(token =>
+        readReplyFn(config.t3.origin, token, threadId, runId, {
+          afterSequence: sequence,
+          signal: shutdownController.signal,
+          onMessage: async item => {
+            try {
+              await sendMessage(item);
+            } catch (error) {
+              console.error(
+                'QQ reply delivery failed',
+                key,
+                runId,
+                formatQQApiError(error),
+              );
+              throw error;
+            }
+          },
+          onUpdate: updateStream,
+          onTerminal: run => {
+            if (live) timing('run_terminal', key, runId, run.status, run.completedAt ?? '-');
+          },
+        }),
+      ).finally(() => {
+        clearSlowNoticeTimer();
+        for (const stream of streams.values()) stream.session.cancel();
+      });
+
+      if (!result.body) {
+        console.info('T3 finished without a text reply', key, runId, result.status);
+        if (result.status !== 'completed') {
+          const statusText = result.status === 'interrupted' ? '已中断' : `状态：${result.status}`;
+          await sendNoticeWithRecoveryFallback(
+            `T3 Code 本轮任务未完成（${statusText}），请在 T3 Code 中查看详情。`,
+            'non-completed-run',
+          );
+        } else if (emptyCompletedNotice) {
+          await sendNoticeWithRecoveryFallback(emptyCompletedNotice, 'empty-completed-notice');
+        }
       }
-    }
-    if (result.status === 'completed' && result.backgroundTaskIds.length) {
-      void relayBackground(threadId, runId, result.backgroundTaskIds, reply).catch(error =>
-        console.error('QQ background report failed', runId, error instanceof Error ? error.message : String(error)),
-      );
-    }
-    if (config.bridge.autoSettleThread && result.status === 'completed' && !result.backgroundTaskIds.length) {
-      void t3Cli
-        .withSession(
-          { scopes: ['orchestration:read', 'orchestration:operate'], ttl: '2m', label: 'T3 QQBot settle' },
-          token => settleNativeThread(config.t3.origin, token, threadId),
-        )
-        .catch(() => {});
+      if (result.status === 'completed' && result.backgroundTaskIds.length) {
+        const bgPromise = relayBackground(threadId, runId, result.backgroundTaskIds, reply).catch(error =>
+          console.error('QQ background report failed', runId, error instanceof Error ? error.message : String(error)),
+        );
+        if (!live) {
+          await bgPromise;
+        }
+      }
+      // Write run-level completion receipt so startup auto-recovery will not re-observe finished runs
+      await writeFile(join(root, digest(runId) + '.delivered'), result.status, { mode: 0o600 }).catch(() => {});
+      shouldAutoSettle =
+        Boolean(config.bridge.autoSettleThread) &&
+        result.status === 'completed' &&
+        !result.backgroundTaskIds.length;
+    } finally {
+      clearSlowNoticeTimer();
+      activeObservedRuns.delete(runId);
+      const remaining = Math.max(0, (activeRunsByThread.get(threadId) ?? 1) - 1);
+      if (remaining === 0) {
+        activeRunsByThread.delete(threadId);
+      } else {
+        activeRunsByThread.set(threadId, remaining);
+      }
+      if (shouldAutoSettle && remaining === 0) {
+        void (options.withReadSession
+          ? options.withReadSession(token => settleThreadFn(config.t3.origin, token, threadId))
+          : t3Cli.withSession(
+              { scopes: ['orchestration:read', 'orchestration:operate'], ttl: '2m', label: 'T3 QQBot settle' },
+              token => settleThreadFn(config.t3.origin, token, threadId),
+            )
+        ).catch(() => {});
+      }
     }
   }
 
@@ -882,8 +1347,9 @@ export async function createBridgeRuntime(
       throw error;
     }
 
-    if (!event.content?.trim() && !event.attachments?.length) {
-      await qq.sendText(reply, '请输入消息正文，或附上要发送的文件。');
+    const hasQuote = Boolean(event.quote && (event.quote.text?.trim() || event.quote.attachmentSummary?.trim()));
+    if (!event.content?.trim() && !event.attachments?.length && !hasQuote) {
+      await sendNoticeSafe(reply, '请输入消息正文，或附上要发送的文件。', 'empty-message', key);
       return;
     }
 
@@ -901,9 +1367,23 @@ export async function createBridgeRuntime(
             emptyCompletedNotice = '当前 T3 会话上下文压缩已完成。';
           }
         } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          console.error('QQ slash command failed', slash.name, msg);
-          await qq.sendText(reply, `指令 /${slash.name} 执行失败：${msg}`).catch(() => {});
+          const rawMsg = error instanceof Error ? error.message : String(error);
+          console.error('QQ slash command failed', slash.name, rawMsg);
+          const safeMsg = /ECONNREFUSED|ECONNRESET|ETIMEDOUT|fetch failed|T3 closed|T3 CLI \(/i.test(rawMsg)
+            ? formatUserFacingBridgeError(error, config)
+            : rawMsg.replace(/https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/gi, '$1');
+          await sendNoticeSafe(reply, `指令 /${slash.name} 执行失败：${safeMsg}`, `slash-${slash.name}`, key);
+          return;
+        }
+      } else {
+        const unknownCmd = extractUnknownSlashCommand(event.content ?? '', Boolean(event.attachments?.length));
+        if (unknownCmd) {
+          await sendNoticeSafe(
+            reply,
+            `未识别的指令 ${unknownCmd}，发送 /help 查看可用指令列表。`,
+            'unknown-slash',
+            key,
+          );
           return;
         }
       }
@@ -912,7 +1392,12 @@ export async function createBridgeRuntime(
     const rawAttachments = event.attachments ?? [];
     if (rawAttachments.length > config.attachments.maxPerMessage) {
       await unlink(receipt).catch(() => {});
-      await qq.sendText(reply, `单条消息最多支持 ${config.attachments.maxPerMessage} 个附件，请分批发送。`).catch(() => {});
+      await sendNoticeSafe(
+        reply,
+        `单条消息最多支持 ${config.attachments.maxPerMessage} 个附件，请分批发送。`,
+        'too-many-attachments',
+        key,
+      );
       return;
     }
 
@@ -923,110 +1408,146 @@ export async function createBridgeRuntime(
     });
 
     try {
-      const uploadedAttachments: NativeAttachment[] = [];
-      const localFallbackFiles: LocalFallbackAttachment[] = [];
-      let threadId: string;
-      let accepted: { runId: string; sequence: number };
-      try {
-        const attachmentDir = join(binding.workspace, 'attachments', key);
-        const allowedHosts = new Set(config.attachmentHosts);
-        const downloadOpts = {
-          maxBytes: config.attachments.maxInboundBytes,
-          idleTimeoutMs: config.attachments.downloadIdleTimeoutMs,
-          totalTimeoutMs: config.attachments.downloadTotalTimeoutMs,
-          signal: shutdownController.signal,
-        };
-        const files: { saved: SavedAttachment; source: Attachment }[] = [];
-        for (let index = 0; index < rawAttachments.length; index++) {
-          const item = rawAttachments[index];
-          if (item.stagedName && config.bridge.testStaging) {
-            const saved = await copyStagedAttachment(config.bridge.testStaging, item.stagedName, attachmentDir, index, {
-              maxBytes: config.attachments.maxInboundBytes,
-            });
-            files.push({ saved, source: item });
-            continue;
-          }
-          try {
-            const saved = await saveAttachment(item, attachmentDir, index, allowedHosts, downloadOpts);
-            files.push({ saved, source: item });
-          } catch (primaryError) {
-            if (item.fallback_url) {
-              console.warn(
-                'Primary QQ attachment download failed, retrying fallback URL',
-                key,
-                primaryError instanceof Error ? primaryError.message : String(primaryError),
-              );
-              try {
-                const saved = await saveAttachment(
-                  { ...item, url: item.fallback_url },
-                  attachmentDir,
-                  index,
-                  allowedHosts,
-                  downloadOpts,
-                );
-                files.push({ saved, source: item });
-                continue;
-              } catch (fallbackError) {
-                if (item.asr_refer_text?.trim()) {
-                  console.warn(
-                    'Fallback QQ voice download failed, continuing with ASR transcript only',
-                    key,
-                    fallbackError instanceof Error ? fallbackError.message : String(fallbackError),
-                  );
-                  continue;
-                }
-                throw fallbackError;
-              }
+      const { threadId, accepted, wasAlreadyRunning } = await enqueueScopeDispatch(binding.scopeHash, async () => {
+        const uploadedAttachments: NativeAttachment[] = [];
+        const localFallbackFiles: LocalFallbackAttachment[] = [];
+        try {
+          const attachmentDir = join(binding.workspace, 'attachments', key);
+          const allowedHosts = new Set(config.attachmentHosts);
+          const downloadOpts = {
+            maxBytes: config.attachments.maxInboundBytes,
+            idleTimeoutMs: config.attachments.downloadIdleTimeoutMs,
+            totalTimeoutMs: config.attachments.downloadTotalTimeoutMs,
+            signal: shutdownController.signal,
+          };
+          const files: { saved: SavedAttachment; source: Attachment }[] = [];
+          for (let index = 0; index < rawAttachments.length; index++) {
+            const item = rawAttachments[index];
+            if (item.stagedName && config.bridge.testStaging) {
+              const saved = await copyStagedAttachment(config.bridge.testStaging, item.stagedName, attachmentDir, index, {
+                maxBytes: config.attachments.maxInboundBytes,
+              });
+              files.push({ saved, source: item });
+              continue;
             }
-            if (item.asr_refer_text?.trim()) {
-              console.warn(
-                'QQ voice attachment download failed, continuing with ASR transcript only',
+            try {
+              const saved = await saveAttachment(item, attachmentDir, index, allowedHosts, downloadOpts);
+              files.push({ saved, source: item });
+            } catch (primaryError) {
+              if (item.fallback_url) {
+                console.warn(
+                  'Primary QQ attachment download failed, retrying fallback URL',
+                  key,
+                  primaryError instanceof Error ? primaryError.message : String(primaryError),
+                );
+                try {
+                  const saved = await saveAttachment(
+                    { ...item, url: item.fallback_url },
+                    attachmentDir,
+                    index,
+                    allowedHosts,
+                    downloadOpts,
+                  );
+                  files.push({ saved, source: item });
+                  continue;
+                } catch (fallbackError) {
+                  if (item.asr_refer_text?.trim()) {
+                    console.warn(
+                      'Fallback QQ voice download failed, continuing with ASR transcript only',
+                      key,
+                      fallbackError instanceof Error ? fallbackError.message : String(fallbackError),
+                    );
+                    continue;
+                  }
+                  throw fallbackError;
+                }
+              }
+              if (item.asr_refer_text?.trim()) {
+                console.warn(
+                  'QQ voice attachment download failed, continuing with ASR transcript only',
+                  key,
+                  primaryError instanceof Error ? primaryError.message : String(primaryError),
+                );
+                continue;
+              }
+              throw primaryError;
+            }
+          }
+
+          const resolvedThreadId = await resolveThreadForBinding(binding, scope);
+          let nativeImageBytesTotal = 0;
+          for (const { saved, source } of files) {
+            const mime = resolveAttachmentMime(saved.path, source.content_type);
+            if (saved.sizeBytes <= 0) {
+              localFallbackFiles.push({
+                path: saved.path,
+                fileName: saved.fileName,
+                mimeType: mime,
+                sizeBytes: saved.sizeBytes,
+                reason: 'empty file (0 B); T3 native attachments require >= 1 byte',
+              });
+              continue;
+            }
+            const isImage = isT3NativeImageMime(mime);
+            if (isImage) {
+              const fitsImageTotal = nativeImageBytesTotal + saved.sizeBytes <= T3_MAX_TOTAL_IMAGE_BYTES;
+              if (saved.sizeBytes <= T3_MAX_IMAGE_BYTES && fitsImageTotal) {
+                try {
+                  uploadedAttachments.push(
+                    await observer.upload(saved.path, saved.fileName, mime, {
+                      forceType: 'image',
+                      timeoutMs: config.attachments.uploadTimeoutMs,
+                    }),
+                  );
+                  nativeImageBytesTotal += saved.sizeBytes;
+                  continue;
+                } catch (uploadError) {
+                  if (!isT3AttachmentValidationRejection(uploadError)) throw uploadError;
+                  console.warn(
+                    'T3 rejected native image attachment, falling back to workspace path',
+                    key,
+                    saved.fileName,
+                    uploadError instanceof Error ? uploadError.message : String(uploadError),
+                  );
+                }
+              } else if (saved.sizeBytes <= T3_MAX_FILE_BYTES && fitsImageTotal) {
+                try {
+                  uploadedAttachments.push(
+                    await observer.upload(saved.path, saved.fileName, mime, {
+                      forceType: 'file',
+                      timeoutMs: config.attachments.uploadTimeoutMs,
+                    }),
+                  );
+                  nativeImageBytesTotal += saved.sizeBytes;
+                  continue;
+                } catch (uploadError) {
+                  if (!isT3AttachmentValidationRejection(uploadError)) throw uploadError;
+                  console.warn(
+                    'T3 rejected large image as file attachment, falling back to workspace path',
+                    key,
+                    saved.fileName,
+                    uploadError instanceof Error ? uploadError.message : String(uploadError),
+                  );
+                }
+              }
+              localFallbackFiles.push({
+                path: saved.path,
+                fileName: saved.fileName,
+                mimeType: mime,
+                sizeBytes: saved.sizeBytes,
+                reason: 'exceeds T3 native image attachment limit',
+              });
+              console.info(
+                'Attachment kept on workspace disk (exceeds T3 native image limit)',
                 key,
-                primaryError instanceof Error ? primaryError.message : String(primaryError),
+                saved.fileName,
+                formatByteSize(saved.sizeBytes),
+                saved.path,
               );
               continue;
             }
-            throw primaryError;
-          }
-        }
 
-        threadId = await resolveThreadForBinding(binding, scope);
-        let nativeImageBytesTotal = 0;
-        for (const { saved, source } of files) {
-          const mime = resolveAttachmentMime(saved.path, source.content_type);
-          if (saved.sizeBytes <= 0) {
-            localFallbackFiles.push({
-              path: saved.path,
-              fileName: saved.fileName,
-              mimeType: mime,
-              sizeBytes: saved.sizeBytes,
-              reason: 'empty file (0 B); T3 native attachments require >= 1 byte',
-            });
-            continue;
-          }
-          const isImage = isT3NativeImageMime(mime);
-          if (isImage) {
-            const fitsImageTotal = nativeImageBytesTotal + saved.sizeBytes <= T3_MAX_TOTAL_IMAGE_BYTES;
-            if (saved.sizeBytes <= T3_MAX_IMAGE_BYTES && fitsImageTotal) {
-              try {
-                uploadedAttachments.push(
-                  await observer.upload(saved.path, saved.fileName, mime, {
-                    forceType: 'image',
-                    timeoutMs: config.attachments.uploadTimeoutMs,
-                  }),
-                );
-                nativeImageBytesTotal += saved.sizeBytes;
-                continue;
-              } catch (uploadError) {
-                if (!isT3AttachmentValidationRejection(uploadError)) throw uploadError;
-                console.warn(
-                  'T3 rejected native image attachment, falling back to workspace path',
-                  key,
-                  saved.fileName,
-                  uploadError instanceof Error ? uploadError.message : String(uploadError),
-                );
-              }
-            } else if (saved.sizeBytes <= T3_MAX_FILE_BYTES && fitsImageTotal) {
+            if (saved.sizeBytes <= T3_MAX_FILE_BYTES) {
               try {
                 uploadedAttachments.push(
                   await observer.upload(saved.path, saved.fileName, mime, {
@@ -1034,110 +1555,86 @@ export async function createBridgeRuntime(
                     timeoutMs: config.attachments.uploadTimeoutMs,
                   }),
                 );
-                nativeImageBytesTotal += saved.sizeBytes;
                 continue;
               } catch (uploadError) {
                 if (!isT3AttachmentValidationRejection(uploadError)) throw uploadError;
                 console.warn(
-                  'T3 rejected large image as file attachment, falling back to workspace path',
+                  'T3 rejected native file attachment, falling back to workspace path',
                   key,
                   saved.fileName,
                   uploadError instanceof Error ? uploadError.message : String(uploadError),
                 );
               }
             }
+
             localFallbackFiles.push({
               path: saved.path,
               fileName: saved.fileName,
               mimeType: mime,
               sizeBytes: saved.sizeBytes,
-              reason: 'exceeds T3 native image attachment limit',
+              reason: `exceeds T3 native file limit (${formatByteSize(T3_MAX_FILE_BYTES)})`,
             });
             console.info(
-              'Attachment kept on workspace disk (exceeds T3 native image limit)',
+              'Attachment kept on workspace disk (exceeds T3 native file limit)',
               key,
               saved.fileName,
               formatByteSize(saved.sizeBytes),
               saved.path,
             );
-            continue;
           }
 
-          if (saved.sizeBytes <= T3_MAX_FILE_BYTES) {
-            try {
-              uploadedAttachments.push(
-                await observer.upload(saved.path, saved.fileName, mime, {
-                  forceType: 'file',
-                  timeoutMs: config.attachments.uploadTimeoutMs,
-                }),
-              );
-              continue;
-            } catch (uploadError) {
-              if (!isT3AttachmentValidationRejection(uploadError)) throw uploadError;
-              console.warn(
-                'T3 rejected native file attachment, falling back to workspace path',
-                key,
-                saved.fileName,
-                uploadError instanceof Error ? uploadError.message : String(uploadError),
-              );
-            }
-          }
-
-          localFallbackFiles.push({
-            path: saved.path,
-            fileName: saved.fileName,
-            mimeType: mime,
-            sizeBytes: saved.sizeBytes,
-            reason: `exceeds T3 native file limit (${formatByteSize(T3_MAX_FILE_BYTES)})`,
-          });
-          console.info(
-            'Attachment kept on workspace disk (exceeds T3 native file limit)',
-            key,
-            saved.fileName,
-            formatByteSize(saved.sizeBytes),
-            saved.path,
+          const dispatchText = buildInboundMessageText(
+            event.content,
+            rawAttachments,
+            uploadedAttachments,
+            localFallbackFiles,
+            event.quote,
           );
-        }
-
-        const dispatchText = buildInboundMessageText(
-          event.content,
-          rawAttachments,
-          uploadedAttachments,
-          localFallbackFiles,
-          event.quote,
-        );
-        accepted = await t3Cli.withSession(
-          { scopes: ['orchestration:read', 'orchestration:operate'], ttl: '2m', label: 'T3 QQBot delivery' },
-          token =>
-            dispatchMessage(config.t3.origin, token, {
-              threadId,
+          const withDispatchSession =
+            options.withReadSession ??
+            (<T>(fn: (token: string) => Promise<T>) =>
+              t3Cli.withSession(
+                { scopes: ['orchestration:read', 'orchestration:operate'], ttl: '2m', label: 'T3 QQBot delivery' },
+                fn,
+              ));
+          const dispatchResult = await withDispatchSession(token =>
+            dispatchMessageFn(config.t3.origin, token, {
+              threadId: resolvedThreadId,
               key,
               text: dispatchText,
               attachments: uploadedAttachments,
             }),
-        );
-      } catch (error) {
-        await unlink(receipt).catch(() => {});
-        for (const att of uploadedAttachments) {
-          await observer.call('t3_attachment_discard', { attachmentId: att.id }).catch(() => {});
+          );
+          const alreadyRunning = (activeRunsByThread.get(resolvedThreadId) ?? 0) > 0;
+          const record: PersistedRunRecord = {
+            key,
+            scope,
+            scopeHash: binding.scopeHash,
+            reply,
+            thread: resolvedThreadId,
+            runId: dispatchResult.runId,
+            workspace: binding.workspace,
+            sequence: dispatchResult.sequence,
+          };
+          await writeFile(join(root, digest(dispatchResult.runId) + '.run.json'), JSON.stringify(record), {
+            mode: 0o600,
+          });
+          return { threadId: resolvedThreadId, accepted: dispatchResult, wasAlreadyRunning: alreadyRunning };
+        } catch (error) {
+          await unlink(receipt).catch(() => {});
+          for (const att of uploadedAttachments) {
+            await observer.call('t3_attachment_discard', { attachmentId: att.id }).catch(() => {});
+          }
+          await sendNoticeSafe(reply, formatUserFacingBridgeError(error, config), 'dispatch-error', key);
+          throw error;
         }
-        await qq.sendText(reply, formatUserFacingBridgeError(error, config)).catch(() => {});
-        throw error;
-      }
+      });
 
-      const record: PersistedRunRecord = {
-        key,
-        scope,
-        scopeHash: binding.scopeHash,
-        reply,
-        thread: threadId,
-        runId: accepted.runId,
-        workspace: binding.workspace,
-        sequence: accepted.sequence,
-      };
-      await writeFile(join(root, digest(accepted.runId) + '.run.json'), JSON.stringify(record), { mode: 0o600 });
       timing('dispatch_ack', key, accepted.runId);
       console.info('T3 accepted', key, threadId, accepted.runId);
+      if (wasAlreadyRunning) {
+        await sendNoticeSafe(reply, '已加入队列，等待当前任务完成。', 'queued-notice', key);
+      }
       await observeRun(key, reply, threadId, accepted.runId, accepted.sequence, true, emptyCompletedNotice);
     } finally {
       stopTyping();
@@ -1159,9 +1656,10 @@ export async function createBridgeRuntime(
   let server: Server | null = null;
   if (options.listen !== false) {
     const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
-      if (req.method === 'GET' && (req.url === '/health' || req.url === '/ready')) {
+      const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+      if (req.method === 'GET' && (pathname === '/health' || pathname === '/ready')) {
         const t3Running = await checkHealth();
-        const ready = t3Running && (req.url !== '/ready' || config.bindings.length > 0);
+        const ready = t3Running && (pathname !== '/ready' || config.bindings.length > 0);
         res.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -1173,7 +1671,7 @@ export async function createBridgeRuntime(
         return;
       }
 
-      if (req.method !== 'POST' || req.url !== '/events') {
+      if (req.method !== 'POST' || pathname !== '/events') {
         res.writeHead(404).end();
         return;
       }
@@ -1247,6 +1745,53 @@ export async function createBridgeRuntime(
         resolveListen();
       });
     });
+  }
+
+  const shouldAutoRecover = options.autoRecoverOnStartup ?? options.listen !== false;
+  if (shouldAutoRecover) {
+    void (async () => {
+      const removed = await cleanupStaleStateFiles(root, options.stateMaxAgeMs ?? DEFAULT_STATE_MAX_AGE_MS);
+      if (removed > 0) {
+        console.info(`Cleaned up ${removed} stale state file(s) from ${root}`);
+      }
+      let entries: string[];
+      try {
+        entries = await readdir(root);
+      } catch {
+        return;
+      }
+      const now = Date.now();
+      for (const name of entries) {
+        if (shutdownController.signal.aborted) break;
+        if (!name.endsWith('.run.json')) continue;
+        const filePath = join(root, name);
+        try {
+          const info = await stat(filePath);
+          if (!info.isFile() || now - info.mtimeMs > STARTUP_RECOVER_WINDOW_MS) continue;
+          const raw = await readFile(filePath, 'utf8');
+          const record = JSON.parse(raw) as PersistedRunRecord;
+          if (!record?.runId || !record.thread || !record.reply) continue;
+          const runDeliveredPath = join(root, digest(record.runId) + '.delivered');
+          const alreadyFinished = await readFile(runDeliveredPath).then(
+            () => true,
+            err => ((err as NodeJS.ErrnoException).code === 'ENOENT' ? false : Promise.reject(err)),
+          );
+          if (alreadyFinished || activeObservedRuns.has(record.runId)) continue;
+          console.info('Auto-recovering unfinished run on startup', record.runId, record.thread);
+          void observeRun(record.key, record.reply, record.thread, record.runId, record.sequence, false).catch(
+            error => {
+              console.warn(
+                'Startup auto-recovery failed for run',
+                record.runId,
+                error instanceof Error ? error.message : String(error),
+              );
+            },
+          );
+        } catch (error) {
+          console.warn('Startup recovery scan skipped file', name, error instanceof Error ? error.message : String(error));
+        }
+      }
+    })();
   }
 
   return {

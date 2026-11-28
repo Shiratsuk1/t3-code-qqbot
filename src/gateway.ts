@@ -1,6 +1,7 @@
 import { appendFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { QQBot, contentSanitizer, mentionGate, messageFilter } from '@tencent-connect/qqbot-nodejs';
 import { isMainModule, loadCredentials, loadGatewayConfig } from './config.ts';
 import type { ResolvedGatewayOnlyConfig } from './config.ts';
@@ -9,10 +10,17 @@ import type { Attachment, Credentials, InboundQuote } from './types.ts';
 /** QQ Open Platform message_type code for quote-reply messages (matches SDK `MSG_TYPE_QUOTE`). */
 export const MSG_TYPE_QUOTE = 103;
 
+const BRIDGE_RETRY_DELAYS_MS = [300, 600] as const;
+
+function stripLeadingMentions(text: string): string {
+  return text.replace(/^(?:\s*<@!?[^>]+>)+/, '').trim();
+}
+
 function stripCommandPrefix(text: string, prefix: string): string {
-  if (!prefix) return text.trim();
+  const withoutMentions = stripLeadingMentions(text);
+  if (!prefix) return withoutMentions;
   const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return text.replace(new RegExp(`^\\s*${escaped}(?:\\s+|$)`), '').trim();
+  return withoutMentions.replace(new RegExp(`^\\s*${escaped}(?:\\s+|$)`), '').trim();
 }
 
 function normalizeAttachmentUrl(rawUrl: string): string {
@@ -120,6 +128,52 @@ export function extractInboundPayload(
   };
 }
 
+export async function forwardToBridge(
+  endpoint: string,
+  bridgeSecret: string,
+  payload: unknown,
+  options: {
+    fetchImpl?: typeof fetch;
+    retryDelaysMs?: readonly number[];
+    timeoutMs?: number;
+  } = {},
+): Promise<{ status: number }> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const retryDelays = options.retryDelaysMs ?? BRIDGE_RETRY_DELAYS_MS;
+  const timeoutMs = options.timeoutMs ?? 5_000;
+  const body = JSON.stringify(payload);
+
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    try {
+      const response = await fetchImpl(endpoint, {
+        method: 'POST',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          Authorization: `Bearer ${bridgeSecret}`,
+          'Content-Type': 'application/json',
+        },
+        body,
+      });
+      await response.body?.cancel().catch(() => {});
+      if ((response.status === 502 || response.status === 503) && attempt < retryDelays.length) {
+        console.warn(`Bridge returned HTTP ${response.status}, retrying (${attempt + 1}/${retryDelays.length})...`);
+        await sleep(retryDelays[attempt]);
+        continue;
+      }
+      return { status: response.status };
+    } catch (error) {
+      if (attempt < retryDelays.length) {
+        const reason = error instanceof Error ? error.message : String(error);
+        console.warn(`Bridge ingress network error (${reason}), retrying (${attempt + 1}/${retryDelays.length})...`);
+        await sleep(retryDelays[attempt]);
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new Error('Bridge ingress retries exhausted');
+}
+
 export async function startGateway(
   config: ResolvedGatewayOnlyConfig,
   credentials: Credentials,
@@ -172,28 +226,19 @@ export async function startGateway(
     }
     const group = target.scope === 'group';
     const { content, attachments, quote } = extractInboundPayload(message, config.gateway.stripPrefix);
-    if (!content && !attachments.length) return;
+    if (!content && !attachments.length && !quote) return;
 
     try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        signal: AbortSignal.timeout(5_000),
-        headers: {
-          Authorization: `Bearer ${credentials.bridgeSecret}`,
-          'Content-Type': 'application/json',
+      const response = await forwardToBridge(endpoint, credentials.bridgeSecret, {
+        t: group ? 'GROUP_AT_MESSAGE_CREATE' : 'C2C_MESSAGE_CREATE',
+        d: {
+          id: target.msgId,
+          content,
+          attachments,
+          ...(quote ? { quote } : {}),
+          ...(group ? { group_openid: target.targetId } : { author: { user_openid: target.targetId } }),
         },
-        body: JSON.stringify({
-          t: group ? 'GROUP_AT_MESSAGE_CREATE' : 'C2C_MESSAGE_CREATE',
-          d: {
-            id: target.msgId,
-            content,
-            attachments,
-            ...(quote ? { quote } : {}),
-            ...(group ? { group_openid: target.targetId } : { author: { user_openid: target.targetId } }),
-          },
-        }),
       });
-      await response.body?.cancel().catch(() => {});
       if (response.status === 403) {
         console.warn(
           `[unbound] Bridge rejected unbound scope ${target.scope}:${target.targetId}. Check bridge logs and add it to config.json.`,
