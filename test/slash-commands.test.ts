@@ -341,8 +341,12 @@ test('createSlashCommandHandler executes /model, /think, /provider, /status, /ne
     assert.match(replies.at(-1)!, /全部可用供应商与模型一览/);
     assert.match(replies.at(-1)!, /gpt-6\.2-sol/);
     assert.match(replies.at(-1)!, /claudeAgent/);
-    assert.doesNotMatch(replies.at(-1)!, /antigravity_cloudstay/);
     assert.match(replies.at(-1)!, /\/model antigravity_demo\/gemini-4-neon/);
+    const mentionedExamples = [...replies.at(-1)!.matchAll(/\/model\s+([^/\s]+)\//g)].map(m => m[1]);
+    assert.ok(mentionedExamples.length > 0);
+    for (const inst of mentionedExamples) {
+      assert.ok(['antigravity_demo', 'codex', 'claudeAgent'].includes(inst), `unexpected example instance: ${inst}`);
+    }
 
     // /model 4c reports fallback explicitly
     assert.equal(await handler({ name: 'model', args: '4c' }, binding, 'c2c:U1'), 'handled');

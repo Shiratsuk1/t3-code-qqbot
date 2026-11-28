@@ -797,6 +797,7 @@ export async function createBridgeRuntime(
     runId: string,
     taskIds: string[],
     reply: ReplyAddress,
+    live = true,
   ): Promise<void> {
     const settled = await Promise.allSettled(
       taskIds.map(async itemId => {
@@ -825,7 +826,7 @@ export async function createBridgeRuntime(
               for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
                 const chunk = chunks[chunkIndex];
                 let delivered = false;
-                if (chunkIndex === 0 && reply.scope === 'c2c' && config.bridge.enableStreaming && reply.msgId) {
+                if (chunkIndex === 0 && live && reply.scope === 'c2c' && config.bridge.enableStreaming && reply.msgId) {
                   const bgApi = new ReplyStreamApi(
                     streamClient,
                     sharedTokenManager,
@@ -1298,7 +1299,7 @@ export async function createBridgeRuntime(
         }
       }
       if (result.status === 'completed' && result.backgroundTaskIds.length) {
-        const bgPromise = relayBackground(threadId, runId, result.backgroundTaskIds, reply).catch(error =>
+        const bgPromise = relayBackground(threadId, runId, result.backgroundTaskIds, reply, live).catch(error =>
           console.error('QQ background report failed', runId, error instanceof Error ? error.message : String(error)),
         );
         if (!live) {

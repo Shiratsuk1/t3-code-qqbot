@@ -494,9 +494,9 @@ test('native WS helpers create full-access threads, switch models, stop, and set
                   id: msg.payload.threadId,
                   runtimeMode: 'full-access',
                   interactionMode: 'default',
-                  providerInstanceId: 'antigravity_yzksrs',
+                  providerInstanceId: 'antigravity_primary',
                   modelSelection: {
-                    instanceId: 'antigravity_yzksrs',
+                    instanceId: 'antigravity_primary',
                     model: 'gemini-3.8-flash',
                     options: [{ id: 'thought_level', value: 'low' }],
                   },
@@ -522,7 +522,7 @@ test('native WS helpers create full-access threads, switch models, stop, and set
     const created = await createNativeThread(origin, 'tok', {
       projectId: 'proj-1',
       title: 'Full Access Thread',
-      modelSelection: { instanceId: 'antigravity_yzksrs', model: 'gemini-3.8-flash' },
+      modelSelection: { instanceId: 'antigravity_primary', model: 'gemini-3.8-flash' },
     });
     assert.ok(created.threadId);
     assert.equal(dispatched[0]?.type, 'thread.create');
@@ -530,7 +530,7 @@ test('native WS helpers create full-access threads, switch models, stop, and set
     assert.equal(dispatched[0]?.interactionMode, 'default');
 
     await setThreadModelSelection(origin, 'tok', 't-full', {
-      instanceId: 'antigravity_cloudstay',
+      instanceId: 'antigravity_secondary',
       model: 'gemini-4-neon',
       options: [{ id: 'thought_level', value: 'high' }],
     });

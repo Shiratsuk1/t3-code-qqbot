@@ -1016,8 +1016,9 @@ test('startup recovery scans unfinished .run.json, live=false falls back on expi
   );
 
   try {
-    // Wait for async startup recovery (including awaited relayBackground) to finish
-    for (let i = 0; i < 40 && delivered.length < 2; i++) {
+    // Wait for async startup recovery (including awaited relayBackground and run-level receipt write) to finish
+    const runDeliveredPath = join(stateDir, digest('run-startup-1') + '.delivered');
+    for (let i = 0; i < 40 && (delivered.length < 2 || !existsSync(runDeliveredPath)); i++) {
       await new Promise(r => setTimeout(r, 25));
     }
     assert.equal(delivered.length, 2);
@@ -1025,7 +1026,7 @@ test('startup recovery scans unfinished .run.json, live=false falls back on expi
     assert.equal(delivered[0].text, '恢复的主回复');
     assert.equal(delivered[1].msgId, undefined);
     assert.match(delivered[1].text, /子任务A · completed\n后台执行完毕/);
-    assert.ok(existsSync(join(stateDir, digest('run-startup-1') + '.delivered')));
+    assert.ok(existsSync(runDeliveredPath));
   } finally {
     await runtime.close();
     await rm(dir, { recursive: true, force: true });
