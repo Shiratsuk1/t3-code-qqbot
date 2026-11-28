@@ -533,7 +533,51 @@ export async function createBridgeRuntime(
               const chars = Array.from(summary);
               const maxChars = config.bridge.maxMessageChars;
               for (let offset = 0; offset < chars.length; offset += maxChars) {
-                await qq.sendText(target, chars.slice(offset, offset + maxChars).join(''));
+                const chunk = chars.slice(offset, offset + maxChars).join('');
+                let delivered = false;
+                if (offset === 0 && reply.scope === 'c2c' && config.bridge.enableStreaming && reply.msgId) {
+                  const bgApi = new ReplyStreamApi(
+                    streamClient,
+                    sharedTokenManager,
+                    'bg',
+                    runId,
+                    itemId,
+                    timing,
+                    options.sendC2CStreamMessage,
+                  );
+                  const bgSession = new StreamSession(bgApi, {
+                    openid: reply.targetId,
+                    msgId: reply.msgId,
+                    creds: { appId: credentials.appId, clientSecret: credentials.appSecret },
+                    logger: {
+                      info: () => {},
+                      error: (message: string, ...args: unknown[]) => {
+                        const extra = args.length > 0 ? ' ' + args.map(arg => formatQQApiError(arg)).join(' ') : '';
+                        console.warn('QQ background stream error', runId, itemId, `${message}${extra}`.trim());
+                      },
+                    },
+                  });
+                  try {
+                    const internal = bgSession as unknown as StreamSessionInternal;
+                    internal.pendingText = chunk;
+                    const sent = await bgSession.complete();
+                    if (sent?.id) {
+                      delivered = true;
+                    }
+                  } catch (streamError) {
+                    console.warn(
+                      'QQ background stream delivery failed, falling back to normal text',
+                      runId,
+                      itemId,
+                      formatQQApiError(streamError),
+                    );
+                  } finally {
+                    bgSession.cancel();
+                  }
+                }
+                if (!delivered) {
+                  await qq.sendText(target, chunk);
+                }
               }
               await writeFile(receipt, '1', { mode: 0o600 });
               console.info('QQ background report delivered', runId, itemId);
