@@ -17,12 +17,14 @@ import {
 } from '../src/config.ts';
 import { digest, isHostAllowed } from '../src/protocol.ts';
 
-test('scopeToHash accepts plain c2c/group scopes and sha256 hashes', () => {
+test('scopeToHash accepts plain c2c/group scopes and sha256 hashes and rejects placeholders', () => {
   const plain = scopeToHash('c2c:USER_OPENID_123');
   assert.equal(plain, digest('c2c:USER_OPENID_123'));
   assert.equal(scopeToHash(`sha256:${plain.toUpperCase()}`), plain);
   assert.equal(scopeToHash('group:GROUP_OPENID_456'), digest('group:GROUP_OPENID_456'));
-  assert.throws(() => scopeToHash('invalid-scope'), /Invalid binding scope/);
+  assert.throws(() => scopeToHash('invalid-scope'), /无效的绑定 scope/);
+  assert.throws(() => scopeToHash('c2c:REPLACE_WITH_YOUR_USER_OPENID'), /占位符.*t3-qqbot bind/);
+  assert.throws(() => scopeToHash('group:YOUR_GROUP_OPENID'), /占位符.*t3-qqbot bind/);
 });
 
 test('isLoopbackOrigin allows loopback only', () => {
@@ -33,7 +35,7 @@ test('isLoopbackOrigin allows loopback only', () => {
   assert.equal(isLoopbackOrigin('https://example.com'), false);
 });
 
-test('parseConfig resolves relative paths, normalizes hosts, validates bounds, and rejects non-loopback origins', () => {
+test('parseConfig resolves relative paths, normalizes hosts, validates bounds, and rejects invalid inputs', () => {
   const basePath = join(tmpdir(), 't3-qqbot-cfg-test', 'config.json');
   const parsed = parseConfig(
     {
@@ -78,24 +80,37 @@ test('parseConfig resolves relative paths, normalizes hosts, validates bounds, a
   );
   assert.equal(streamingDisabled.bridge.enableStreaming, false);
 
-  // Legacy configs carrying the old 4 auto-generated default hosts auto-upgrade to SSRF-guarded open HTTPS mode
+  // Legacy configs carrying ONLY the exact old 4 auto-generated default hosts auto-upgrade to open HTTPS mode
   const upgradedLegacyHosts = parseConfig(
     {
       stateDir: './state',
       t3: { origin: 'http://127.0.0.1:3773' },
       bridge: { port: 18773 },
-      attachmentHosts: [...LEGACY_DEFAULT_ATTACHMENT_HOSTS, 'qqbot.ugcimg.cn'],
+      attachmentHosts: [...LEGACY_DEFAULT_ATTACHMENT_HOSTS.map(h => h.toUpperCase()), 'gchat.qpic.cn'],
       bindings: [],
     },
     basePath,
   );
   assert.deepEqual(upgradedLegacyHosts.attachmentHosts, []);
 
-  // Explicit custom allowlist (not containing the legacy default set) is still respected
+  // Legacy 4 hosts PLUS user-added custom domain MUST be preserved (not wiped)
+  const extendedCustomHosts = parseConfig(
+    {
+      stateDir: './state',
+      t3: { origin: 'http://127.0.0.1:3773' },
+      bridge: { port: 18773 },
+      attachmentHosts: [...LEGACY_DEFAULT_ATTACHMENT_HOSTS, 'custom.example.com'],
+      bindings: [],
+    },
+    basePath,
+  );
+  assert.deepEqual(extendedCustomHosts.attachmentHosts, [...LEGACY_DEFAULT_ATTACHMENT_HOSTS, 'custom.example.com']);
+
+  // Explicit custom allowlist (not matching the legacy default set) is still respected
   assert.equal(isHostAllowed('multimedia.nt.qq.com', parsed.attachmentHosts), true);
   assert.equal(isHostAllowed('grouptalk.c2c.qq.com', parsed.attachmentHosts), false);
 
-  // Attachments config defaults and custom overrides
+  // Attachments config defaults and custom overrides (maxOutboundBytes capped at 100 MiB)
   assert.equal(defaultHosts.attachments.maxInboundBytes, 200 * 1024 * 1024);
   assert.equal(defaultHosts.attachments.maxPerMessage, 10);
   const customAtt = parseConfig(
@@ -105,7 +120,7 @@ test('parseConfig resolves relative paths, normalizes hosts, validates bounds, a
       bridge: { port: 18773 },
       attachments: {
         maxInboundBytes: 300 * 1024 * 1024,
-        maxOutboundBytes: 80 * 1024 * 1024,
+        maxOutboundBytes: 100 * 1024 * 1024,
         maxPerMessage: 20,
         downloadIdleTimeoutMs: 45_000,
         downloadTotalTimeoutMs: 600_000,
@@ -116,8 +131,101 @@ test('parseConfig resolves relative paths, normalizes hosts, validates bounds, a
     basePath,
   );
   assert.equal(customAtt.attachments.maxInboundBytes, 300 * 1024 * 1024);
-  assert.equal(customAtt.attachments.maxOutboundBytes, 80 * 1024 * 1024);
+  assert.equal(customAtt.attachments.maxOutboundBytes, 100 * 1024 * 1024);
   assert.equal(customAtt.attachments.maxPerMessage, 20);
+
+  // P1-04: maxOutboundBytes > 100 MiB rejected
+  assert.throws(
+    () =>
+      parseConfig(
+        {
+          stateDir: './state',
+          t3: { origin: 'http://127.0.0.1:3773' },
+          bridge: { port: 18773 },
+          attachments: { maxOutboundBytes: 100 * 1024 * 1024 + 1 },
+          bindings: [],
+        },
+        basePath,
+      ),
+    /attachments\.maxOutboundBytes/,
+  );
+
+  // P1-20: placeholder scope rejected with bind guidance
+  assert.throws(
+    () =>
+      parseConfig(
+        {
+          stateDir: './state',
+          t3: { origin: 'http://127.0.0.1:3773' },
+          bridge: { port: 18773 },
+          bindings: [{ scope: 'c2c:REPLACE_WITH_YOUR_USER_OPENID', workspace: './ws' }],
+        },
+        basePath,
+      ),
+    /占位符.*t3-qqbot bind/,
+  );
+
+  // P2-4: whitespace stateDir rejected
+  assert.throws(
+    () =>
+      parseConfig(
+        {
+          stateDir: '   ',
+          t3: { origin: 'http://127.0.0.1:3773' },
+          bridge: { port: 18773 },
+          bindings: [],
+        },
+        basePath,
+      ),
+    /stateDir/,
+  );
+
+  // P2-4: invalid gateway.bridgeUrl rejected
+  assert.throws(
+    () =>
+      parseConfig(
+        {
+          stateDir: './state',
+          t3: { origin: 'http://127.0.0.1:3773' },
+          bridge: { port: 18773 },
+          gateway: { bridgeUrl: 'not-a-url' },
+          bindings: [],
+        },
+        basePath,
+      ),
+    /gateway\.bridgeUrl/,
+  );
+
+  // P2-4: downloadTotalTimeoutMs < downloadIdleTimeoutMs rejected
+  assert.throws(
+    () =>
+      parseConfig(
+        {
+          stateDir: './state',
+          t3: { origin: 'http://127.0.0.1:3773' },
+          bridge: { port: 18773 },
+          attachments: { downloadIdleTimeoutMs: 60_000, downloadTotalTimeoutMs: 10_000 },
+          bindings: [],
+        },
+        basePath,
+      ),
+    /downloadTotalTimeoutMs.*downloadIdleTimeoutMs/,
+  );
+
+  // P2-4: t3.env rejects array
+  assert.throws(
+    () =>
+      parseConfig(
+        {
+          stateDir: './state',
+          t3: { origin: 'http://127.0.0.1:3773', env: ['a', 'b'] as unknown as Record<string, string> },
+          bridge: { port: 18773 },
+          bindings: [],
+        },
+        basePath,
+      ),
+    /t3\.env/,
+  );
 
   assert.throws(
     () =>
@@ -131,7 +239,7 @@ test('parseConfig resolves relative paths, normalizes hosts, validates bounds, a
         },
         basePath,
       ),
-    /Invalid attachmentHosts entry/,
+    /无效的 attachmentHosts/,
   );
 
   assert.throws(
@@ -146,7 +254,7 @@ test('parseConfig resolves relative paths, normalizes hosts, validates bounds, a
         },
         basePath,
       ),
-    /Invalid attachments\.maxInboundBytes/,
+    /attachments\.maxInboundBytes/,
   );
 
   assert.throws(
@@ -160,7 +268,7 @@ test('parseConfig resolves relative paths, normalizes hosts, validates bounds, a
         },
         basePath,
       ),
-    /must target loopback/,
+    /本机回环地址/,
   );
 
   assert.throws(
@@ -174,7 +282,7 @@ test('parseConfig resolves relative paths, normalizes hosts, validates bounds, a
         },
         basePath,
       ),
-    /Invalid bridge\.maxMessageChars/,
+    /bridge\.maxMessageChars/,
   );
 
   assert.throws(
@@ -188,11 +296,11 @@ test('parseConfig resolves relative paths, normalizes hosts, validates bounds, a
         },
         basePath,
       ),
-    /Invalid bridge\.enableStreaming/,
+    /bridge\.enableStreaming/,
   );
 });
 
-test('loadGatewayConfig supports minimal split-host gateway config without stateDir or t3.origin', async () => {
+test('loadGatewayConfig supports minimal split-host gateway config and rejects arrays or invalid URLs', async () => {
   const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-gwcfg-'));
   try {
     const gwConfigPath = join(dir, 'gateway.json');
@@ -211,6 +319,14 @@ test('loadGatewayConfig supports minimal split-host gateway config without state
     assert.equal(loaded.gateway.bridgeUrl, 'http://127.0.0.1:18773/events');
     assert.equal(loaded.credentialsFile, credsPath);
     assert.equal(loaded.stateDir, undefined);
+
+    const arrConfigPath = join(dir, 'array.json');
+    await writeFile(arrConfigPath, '[]', 'utf8');
+    await assert.rejects(() => loadGatewayConfig(arrConfigPath), /JSON 对象/);
+
+    const badUrlPath = join(dir, 'bad-url.json');
+    await writeFile(badUrlPath, JSON.stringify({ gateway: { bridgeUrl: 'ftp://bad/events' } }), 'utf8');
+    await assert.rejects(() => loadGatewayConfig(badUrlPath), /gateway\.bridgeUrl/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -223,7 +339,7 @@ test('samePath and isSameOrInsidePath handle platform case sensitivity and path 
   assert.equal(isSameOrInsidePath('/opt/proj2', '/opt/proj', 'linux'), false);
 });
 
-test('loadCredentials supports file, env override without ENOENT, and optional bridgeSecret', async () => {
+test('loadCredentials supports file, env override, precise missing/placeholder errors, and friendly ENOENT', async () => {
   const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-creds-'));
   try {
     const file = join(dir, 'credentials.json');
@@ -251,6 +367,12 @@ test('loadCredentials supports file, env override without ENOENT, and optional b
       bridgeSecret: 'env-br',
     });
 
+    // Missing file without env vars produces friendly Chinese guidance instead of raw ENOENT
+    await assert.rejects(
+      () => loadCredentials({ credentialsFile: missingFile }, {}),
+      /未找到 QQ 机器人凭据文件.*t3-qqbot login.*t3-qqbot init/,
+    );
+
     // publish.ts mode: requireBridgeSecret=false succeeds without bridgeSecret
     const mediaOnly = await loadCredentials(
       { credentialsFile: missingFile },
@@ -260,12 +382,33 @@ test('loadCredentials supports file, env override without ENOENT, and optional b
     assert.equal(mediaOnly.appId, 'env-app');
     assert.equal(mediaOnly.appSecret, 'env-sec');
 
+    // Precisely lists ONLY missing field (appSecret)
+    await writeFile(
+      file,
+      JSON.stringify({ appId: 'file-app', appSecret: '', bridgeSecret: 'file-bridge' }),
+      'utf8',
+    );
+    await assert.rejects(
+      () => loadCredentials({ credentialsFile: file }, {}),
+      err => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return msg.includes('appSecret') && !msg.includes('appId') && !msg.includes('bridgeSecret');
+      },
+    );
+
+    // Precisely lists ONLY placeholder field (appId)
     await writeFile(
       file,
       JSON.stringify({ appId: 'REPLACE_WITH_APP', appSecret: 's', bridgeSecret: 'b' }),
       'utf8',
     );
-    await assert.rejects(() => loadCredentials({ credentialsFile: file }, {}), /placeholder values/);
+    await assert.rejects(
+      () => loadCredentials({ credentialsFile: file }, {}),
+      err => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return msg.includes('占位符') && msg.includes('appId') && !msg.includes('appSecret');
+      },
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

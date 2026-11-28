@@ -1,6 +1,6 @@
-# Example systemd user service for Linux
-# Copy to ~/.config/systemd/user/t3-code-qqbot.service
-# Replace /opt/t3-code-qqbot and /usr/bin/node with your actual paths, then run:
+# Linux systemd 用户级守护服务模板
+# 复制到 ~/.config/systemd/user/t3-code-qqbot.service
+# 将 /opt/t3-code-qqbot 与 /usr/bin/node 替换为你的实际路径，然后执行：
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now t3-code-qqbot.service
 #   sudo loginctl enable-linger "$USER"
@@ -11,9 +11,9 @@ After=default.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/t3-code-qqbot
+WorkingDirectory="/opt/t3-code-qqbot"
 Environment=NODE_NO_WARNINGS=1
-ExecStart=/usr/bin/node /opt/t3-code-qqbot/dist/cli.mjs start --config /opt/t3-code-qqbot/config.json
+ExecStart="/usr/bin/node" "/opt/t3-code-qqbot/dist/cli.mjs" start --supervise --config "/opt/t3-code-qqbot/config.json"
 Restart=always
 RestartSec=5
 KillMode=control-group

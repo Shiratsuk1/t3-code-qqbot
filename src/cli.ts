@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { createWriteStream } from 'node:fs';
-import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { closeSync, existsSync, fstatSync, openSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
@@ -21,9 +21,24 @@ import type { ProjectListItem } from './observe.ts';
 import { digest } from './protocol.ts';
 import { runServiceCommand } from './service.ts';
 import { T3Cli } from './t3-cli.ts';
-import type { RawPluginConfig } from './types.ts';
+import type { RawPluginConfig, ResolvedPluginConfig } from './types.ts';
 
 const BOOLEAN_FLAGS = new Set(['help', 'version', 'force', 'install-media-mcp', 'supervise', 'yes']);
+
+const COMMAND_ALLOWED_FLAGS: Record<string, Set<string>> = {
+  init: new Set(['dir', 'config', 'force', 'yes', 'help']),
+  login: new Set(['config', 'help']),
+  config: new Set(['config', 'help']),
+  menu: new Set(['config', 'help']),
+  start: new Set(['config', 'supervise', 'log-file', 'help']),
+  service: new Set(['config', 'name', 'help']),
+  bridge: new Set(['config', 'help']),
+  gateway: new Set(['config', 'help']),
+  bind: new Set(['config', 'scope', 'workspace', 'thread', 'install-media-mcp', 'help']),
+  doctor: new Set(['config', 'help']),
+  recover: new Set(['config', 'help']),
+  help: new Set(['help']),
+};
 
 export function parseArgs(argv: string[]) {
   const positional: string[] = [];
@@ -67,28 +82,38 @@ export function parseArgs(argv: string[]) {
   return { positional, flags };
 }
 
+export function validateCommandFlags(command: string, flags: Map<string, string | boolean>): void {
+  const allowed = COMMAND_ALLOWED_FLAGS[command];
+  if (!allowed) return;
+  for (const flag of flags.keys()) {
+    if (!allowed.has(flag)) {
+      throw new Error(`命令 "${command}" 不支持选项 "--${flag}"。请运行 "t3-qqbot ${command} --help" 查看可用参数。`);
+    }
+  }
+}
+
 function getSiblingEntry(name: 'bridge' | 'gateway' | 'publish'): string {
   const currentExt = extname(import.meta.filename) === '.mjs' ? '.mjs' : '.ts';
   return join(import.meta.dirname, `${name}${currentExt}`);
 }
 
-function printHelp(): void {
-  console.log(`t3-code-qqbot v${APP_VERSION} — 跨平台（Windows & Linux）T3 Code 官方 QQ 机器人插件
+export function getCommandHelp(command?: string): string {
+  const mainHelp = `t3-code-qqbot v${APP_VERSION} — 跨平台（Windows & Linux）T3 Code 官方 QQ 机器人插件
 
 用法：
   t3-qqbot <命令> [选项]
   node dist/cli.mjs <命令> [选项]
 
 常用命令：
-  init [--dir <目录>] [--force] [--yes]
+  init [--dir <目录>] [--config <路径>] [--force] [--yes]
                                      交互式安装向导（扫码/手动填凭据、可选项、绑定与开机自守护；--yes 跳过交互）
   login [--config <路径>]            终端扫码一键绑定 QQ 机器人（自动获取 AppID、AppSecret 与 user_openid）
   config [show|set <键> <值>] [--config <路径>]
-                                     打开交互式配置菜单（或直接查看/修改单项配置）
+                                     打开交互式配置菜单（别名 menu），或直接查看/修改单项配置
   start [--config <路径>] [--supervise] [--log-file <路径>]
-                                     一键同时启动桥接与 QQ 网关（--supervise 崩溃自动重启；--log-file 将输出带时间戳写入文件）
+                                     一键同时启动桥接与 QQ 网关（--supervise 崩溃自动重启；--log-file 落盘并自动轮转日志）
   service <install|uninstall|status|start|stop|restart> [--config <路径>] [--name <名称>]
-                                     注册与管理本机后台自守护（Windows 计划任务 / Linux systemd --user）
+                                     注册与管理本机后台自守护（Windows 无窗口计划任务 / Linux systemd --user）
   bridge [--config <路径>]           仅启动 T3 桥接 HTTP 服务
   gateway [--config <路径>]          仅启动 QQ 官方 WebSocket 网关
   bind --scope <c2c:...|group:...> [--workspace <目录>] [--thread <会话ID>] [--install-media-mcp] [--config <路径>]
@@ -99,24 +124,182 @@ function printHelp(): void {
 通用选项：
   --config <路径>   指定 config.json 路径（默认 ./config.json 或 $T3_QQBOT_CONFIG）
   --version, -v     显示当前版本号
-  --help, -h        显示本帮助信息
-`);
+  --help, -h        显示帮助信息（可加在具体子命令后查看专属参数与示例，如 t3-qqbot bind --help）
+`;
+
+  if (!command || command === 'help') return mainHelp;
+
+  const subHelp: Record<string, string> = {
+    init: `用法：t3-qqbot init [--dir <目录>] [--config <路径>] [--force] [--yes]
+
+说明：
+  运行交互式初始化向导，生成 config.json 与 credentials.json，并引导扫码登录、绑定与后台自守护。
+
+选项：
+  --dir <目录>      指定配置初始化目录（默认当前目录）
+  --config <路径>   直接指定目标 config.json 路径（未传 --dir 时自动取其所在目录）
+  --force           强制覆盖重置现有配置文件（遇损坏 JSON 也会自动按默认模板重置）
+  --yes, -y         非交互静默模式，直接写入默认配置模板与随机 bridgeSecret
+
+示例：
+  t3-qqbot init
+  t3-qqbot init --dir ./my-qqbot --yes
+  t3-qqbot init --config ./my-qqbot/config.json --force
+`,
+    login: `用法：t3-qqbot login [--config <路径>]
+
+说明：
+  在终端生成官方 QQ 机器人绑定二维码，手机 QQ 扫码后自动写入 AppID / AppSecret 并显示你的 c2c:<user_openid>。
+
+选项：
+  --config <路径>   指定 config.json 路径（默认 ./config.json）
+
+示例：
+  t3-qqbot login
+  t3-qqbot login --config ./config.json
+`,
+    config: `用法：
+  t3-qqbot config [--config <路径>]
+  t3-qqbot config show [--config <路径>]
+  t3-qqbot config set <配置键> <值> [--config <路径>]
+
+说明：
+  打开交互式配置菜单（也可使用别名 t3-qqbot menu），或在非交互环境中查看/修改单项配置。
+
+选项：
+  --config <路径>   指定 config.json 路径（默认 ./config.json）
+
+示例：
+  t3-qqbot config
+  t3-qqbot config show
+  t3-qqbot config set bridge.port 18774
+  t3-qqbot config set bridge.enableStreaming false
+`,
+    menu: `用法：t3-qqbot menu [--config <路径>]
+
+说明：
+  t3-qqbot config 的别名，打开交互式配置菜单。
+`,
+    start: `用法：t3-qqbot start [--config <路径>] [--supervise] [--log-file <路径>]
+
+说明：
+  单机模式一键同时启动桥接（bridge）与 QQ 官方网关（gateway）。
+  支持 /update 热更新平滑重启（退出码 75）。
+
+选项：
+  --config <路径>     指定 config.json 路径（默认 ./config.json）
+  --supervise         启用守护监督模式，子进程意外崩溃时自动指数退避重启
+  --log-file <路径>   将子进程标准输出/错误带时间戳写入日志文件（超 10 MiB 自动轮转保留 .1 / .2）
+
+示例：
+  t3-qqbot start
+  t3-qqbot start --supervise --config ./config.json
+  t3-qqbot start --supervise --log-file ./state/service.log
+`,
+    service: `用法：t3-qqbot service <install|uninstall|status|start|stop|restart> [--config <路径>] [--name <名称>]
+
+说明：
+  一键注册与管理本机后台自守护服务：
+  - Windows：无窗口计划任务（wscript.exe + UTF-16 LE BOM run-service.vbs）
+  - Linux：systemd 用户级常驻服务（~/.config/systemd/user/*.service）
+
+选项：
+  --config <路径>   指定 config.json 路径（默认 ./config.json）
+  --name <名称>     自定义计划任务名或 systemd 服务名（默认 "T3 Code QQBot" / "t3-code-qqbot"）
+
+示例：
+  t3-qqbot service install
+  t3-qqbot service status
+  t3-qqbot service restart --name "My QQBot"
+`,
+    bridge: `用法：t3-qqbot bridge [--config <路径>]
+
+说明：
+  仅启动本地 T3 桥接 HTTP 服务（适合双机分离部署中的 T3 主机 B）。
+
+选项：
+  --config <路径>   指定 config.json 路径（默认 ./config.json）
+
+示例：
+  t3-qqbot bridge --config ./config.json
+`,
+    gateway: `用法：t3-qqbot gateway [--config <路径>]
+
+说明：
+  仅启动 QQ 官方 OpenAPI WebSocket 网关（适合双机分离部署中的白名单云主机 A，支持最小化 gateway.json）。
+
+选项：
+  --config <路径>   指定 config.json 或最小化 gateway.json 路径
+
+示例：
+  t3-qqbot gateway --config ./gateway.json
+`,
+    bind: `用法：t3-qqbot bind --scope <c2c:...|group:...> [--workspace <目录>] [--thread <会话ID>] [--install-media-mcp] [--config <路径>]
+
+说明：
+  校验本地工作区或 T3 会话后，将 QQ 对话与 T3 Code 项目绑定写入 config.json。
+
+选项：
+  --scope <标识>         必填。QQ 会话标识（如 c2c:<user_openid>、group:<group_openid> 或 sha256:<64位哈希>）
+  --workspace <目录>     T3 Code 已注册的项目工作区路径（首次聊天自动新建会话）
+  --thread <会话ID>      绑定到 T3 Code 中已存在的指定主会话 ID
+  --install-media-mcp    同时配置或输出 qqbot_send_media 富媒体回传 MCP 配置
+  --config <路径>        指定 config.json 路径（默认 ./config.json）
+
+示例：
+  t3-qqbot bind --scope c2c:YOUR_OPENID --workspace "D:\\Work\\demo" --install-media-mcp
+  t3-qqbot bind --scope c2c:YOUR_OPENID --thread "mcp:thread-123" --install-media-mcp
+`,
+    doctor: `用法：t3-qqbot doctor [--config <路径>]
+
+说明：
+  执行 6 步全链路体检：Node.js 版本、配置文件、本地凭据、T3 CLI 解析、T3 服务可达与绑定工作区注册校验、原生附件上传回环。
+
+选项：
+  --config <路径>   指定 config.json 路径（默认 ./config.json）
+
+示例：
+  t3-qqbot doctor
+  t3-qqbot doctor --config ./config.json
+`,
+    recover: `用法：t3-qqbot recover <runId> [--config <路径>]
+
+说明：
+  对中途断线未完成回传的指定 T3 runId 补发 QQ 回复（可在桥接在线时执行，不会重跑模型）。
+
+选项：
+  --config <路径>   指定 config.json 路径（默认 ./config.json）
+
+示例：
+  t3-qqbot recover run_01abc... --config ./config.json
+`,
+  };
+
+  return subHelp[command] ?? mainHelp;
+}
+
+function printHelp(command?: string): void {
+  console.log(getCommandHelp(command));
 }
 
 function getOptionalStringFlag(flags: Map<string, string | boolean>, name: string): string | undefined {
   if (!flags.has(name)) return undefined;
   const val = flags.get(name);
   if (typeof val !== 'string' || !val.trim()) {
-    throw new Error(`选项 --${name} 需要提供参数值。运行 "t3-qqbot --help" 查看用法。`);
+    throw new Error(`选项 --${name} 需要提供参数值。请运行 "t3-qqbot --help" 查看用法。`);
   }
   return val;
 }
 
 async function cmdInit(flags: Map<string, string | boolean>): Promise<void> {
   const dirFlag = getOptionalStringFlag(flags, 'dir');
-  const dir = resolve(dirFlag ?? process.cwd());
+  const configFlag = getOptionalStringFlag(flags, 'config');
+  const resolvedConfigFlag = configFlag ? resolve(configFlag) : undefined;
+  const dir = resolve(dirFlag ?? (resolvedConfigFlag ? dirname(resolvedConfigFlag) : process.cwd()));
+  const explicitConfigPath = !dirFlag && resolvedConfigFlag ? resolvedConfigFlag : undefined;
   await runInitWizard({
     dir,
+    ...(explicitConfigPath ? { configPath: explicitConfigPath } : {}),
     force: flags.get('force') === true,
     nonInteractive: flags.get('yes') === true,
     cliEntry: import.meta.filename,
@@ -158,28 +341,87 @@ async function waitForBridgeOrExit(
   return { ready: false, exitedEarly };
 }
 
-interface ServiceFileLogger {
+export interface ServiceFileLogger {
   writeLine(line: string): void;
   attach(stream: Readable | null): void;
   close(): Promise<void>;
 }
+
+const DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024;
+const DEFAULT_LOG_MAX_BACKUPS = 2;
 
 function formatLocalLogTimestamp(date = new Date()): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
-async function createServiceFileLogger(logFilePath: string): Promise<ServiceFileLogger> {
+export async function createServiceFileLogger(
+  logFilePath: string,
+  options: { maxBytes?: number; maxBackups?: number } = {},
+): Promise<ServiceFileLogger> {
   const absPath = resolve(logFilePath);
+  const maxBytes = Math.max(128, options.maxBytes ?? DEFAULT_LOG_MAX_BYTES);
+  const maxBackups = Math.max(1, options.maxBackups ?? DEFAULT_LOG_MAX_BACKUPS);
   await mkdir(dirname(absPath), { recursive: true });
-  const ws = createWriteStream(absPath, { flags: 'a', encoding: 'utf8' });
-  ws.on('error', () => {
-    // Avoid unhandled stream errors crashing the supervisor
-  });
+
+  let fd: number | null = openSync(absPath, 'a');
+  let currentBytes = 0;
+  try {
+    currentBytes = fstatSync(fd).size;
+  } catch {
+    currentBytes = 0;
+  }
+  let closed = false;
+
+  const rotateFiles = () => {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors during rotation
+      }
+      fd = null;
+    }
+    try {
+      const oldest = `${absPath}.${maxBackups}`;
+      if (existsSync(oldest)) {
+        unlinkSync(oldest);
+      }
+      for (let i = maxBackups - 1; i >= 1; i--) {
+        const src = `${absPath}.${i}`;
+        const dst = `${absPath}.${i + 1}`;
+        if (existsSync(src)) {
+          renameSync(src, dst);
+        }
+      }
+      if (existsSync(absPath)) {
+        renameSync(absPath, `${absPath}.1`);
+      }
+    } catch {
+      // Best-effort rotation; fall back to reopening current log file
+    }
+    try {
+      fd = openSync(absPath, 'a');
+      currentBytes = fstatSync(fd).size;
+    } catch {
+      fd = null;
+    }
+  };
 
   const writeLine = (line: string) => {
-    if (ws.destroyed || ws.writableEnded) return;
-    ws.write(`[${formatLocalLogTimestamp()}] ${line}\n`);
+    if (closed || fd === null) return;
+    const payload = `[${formatLocalLogTimestamp()}] ${line}\n`;
+    const byteLen = Buffer.byteLength(payload, 'utf8');
+    if (currentBytes > 0 && currentBytes + byteLen > maxBytes) {
+      rotateFiles();
+    }
+    if (fd === null) return;
+    try {
+      writeSync(fd, payload, null, 'utf8');
+      currentBytes += byteLen;
+    } catch {
+      // Avoid unhandled I/O errors crashing the supervisor
+    }
   };
 
   const attach = (stream: Readable | null) => {
@@ -202,14 +444,18 @@ async function createServiceFileLogger(logFilePath: string): Promise<ServiceFile
     });
   };
 
-  const close = () =>
-    new Promise<void>(resolveClose => {
-      if (ws.destroyed || ws.writableEnded) {
-        resolveClose();
-        return;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors
       }
-      ws.end(() => resolveClose());
-    });
+      fd = null;
+    }
+  };
 
   return { writeLine, attach, close };
 }
@@ -227,10 +473,17 @@ async function cmdStart(configPath: string, supervise = false, logFilePath?: str
 
   if (!supervise) {
     try {
-      await runStartOnce(configPath, logger);
+      while (true) {
+        const outcome = await runStartOnce(configPath, logger);
+        if (outcome === 'self-update') {
+          logInfo('检测到 /update 热更新完成，前台模式正在执行平滑重启（重启桥接与网关）...');
+          continue;
+        }
+        break;
+      }
     } catch (error) {
       if (logger) {
-        logError(`Fatal: ${error instanceof Error ? error.message : String(error)}`);
+        logError(`致命错误：${error instanceof Error ? error.message : String(error)}`);
       }
       throw error;
     } finally {
@@ -251,15 +504,19 @@ async function cmdStart(configPath: string, supervise = false, logFilePath?: str
     while (!stopping) {
       const startedAt = Date.now();
       try {
-        await runStartOnce(configPath, logger);
-        if (stopping) break;
+        const outcome = await runStartOnce(configPath, logger);
+        if (stopping || outcome === 'stopped') break;
+        if (outcome === 'self-update') {
+          consecutiveFailures = 0;
+          continue;
+        }
       } catch (error) {
         if (stopping) break;
         const uptimeMs = Date.now() - startedAt;
         consecutiveFailures = uptimeMs > 60_000 ? 1 : consecutiveFailures + 1;
         const backoffMs = Math.min(30_000, 3_000 * Math.pow(2, consecutiveFailures - 1));
         logError(
-          `Supervisor caught failure (${error instanceof Error ? error.message : String(error)}); restarting in ${backoffMs / 1000}s...`,
+          `守护监督捕获异常（${error instanceof Error ? error.message : String(error)}），将在 ${backoffMs / 1000} 秒后重启...`,
         );
         await sleep(backoffMs);
       }
@@ -271,7 +528,7 @@ async function cmdStart(configPath: string, supervise = false, logFilePath?: str
   }
 }
 
-async function runStartOnce(configPath: string, logger?: ServiceFileLogger): Promise<void> {
+async function runStartOnce(configPath: string, logger?: ServiceFileLogger): Promise<'stopped' | 'self-update'> {
   const logInfo = (message: string) => {
     if (logger) logger.writeLine(message);
     else console.info(message);
@@ -287,7 +544,7 @@ async function runStartOnce(configPath: string, logger?: ServiceFileLogger): Pro
   const bridgeEntry = getSiblingEntry('bridge');
   const gatewayEntry = getSiblingEntry('gateway');
 
-  logInfo(`Starting T3 QQBot bridge (${bridgeEntry})...`);
+  logInfo(`正在启动 T3 QQBot 桥接服务（${bridgeEntry}）...`);
   const bridgeChild = spawn(process.execPath, [bridgeEntry, config.configPath], {
     stdio: logger ? ['ignore', 'pipe', 'pipe'] : 'inherit',
     env: process.env,
@@ -310,13 +567,13 @@ async function runStartOnce(configPath: string, logger?: ServiceFileLogger): Pro
     }
     if (startup.exitedEarly) {
       throw new Error(
-        `Bridge exited during startup (code=${startup.exitedEarly.code}, signal=${startup.exitedEarly.signal})`,
+        `桥接服务在启动阶段退出（code=${startup.exitedEarly.code}, signal=${startup.exitedEarly.signal}）`,
       );
     }
-    throw new Error(`Bridge failed to start listening on ${healthUrl}`);
+    throw new Error(`桥接服务未能在规定时间内监听 ${healthUrl}`);
   }
 
-  logInfo(`Starting T3 QQBot gateway (${gatewayEntry})...`);
+  logInfo(`正在启动 T3 QQBot 官方网关（${gatewayEntry}）...`);
   const gatewayChild = spawn(process.execPath, [gatewayEntry, config.configPath], {
     stdio: logger ? ['ignore', 'pipe', 'pipe'] : 'inherit',
     env: process.env,
@@ -346,19 +603,21 @@ async function runStartOnce(configPath: string, logger?: ServiceFileLogger): Pro
     }
   };
 
-  await new Promise<void>((resolveRun, rejectRun) => {
-    const finish = (error?: Error) => {
+  return await new Promise<'stopped' | 'self-update'>((resolveRun, rejectRun) => {
+    const finish = (outcomeOrError: 'stopped' | 'self-update' | Error) => {
       process.off('SIGINT', onSigint);
       process.off('SIGTERM', onSigterm);
-      if (error) rejectRun(error);
-      else resolveRun();
+      if (outcomeOrError instanceof Error) rejectRun(outcomeOrError);
+      else resolveRun(outcomeOrError);
     };
 
     const shutdownClean = (fromSigint: boolean) => {
       if (shuttingDown) return;
       shuttingDown = true;
       terminateChildren(fromSigint);
-      void Promise.race([Promise.all([bridgeExitPromise, gatewayExitPromise]), sleep(2_500)]).then(() => finish());
+      void Promise.race([Promise.all([bridgeExitPromise, gatewayExitPromise]), sleep(2_500)]).then(() =>
+        finish('stopped'),
+      );
     };
 
     const onSigint = () => shutdownClean(true);
@@ -370,12 +629,12 @@ async function runStartOnce(configPath: string, logger?: ServiceFileLogger): Pro
       if (shuttingDown) return;
       shuttingDown = true;
       if (code === SELF_UPDATE_EXIT_CODE) {
-        logInfo(`Bridge requested graceful self-update restart (code=${code}); restarting immediately...`);
+        logInfo(`桥接服务请求热更新重启（退出码 ${code}），正在立即拉起新版进程...`);
         terminateChildren(false);
-        void Promise.race([gatewayExitPromise, sleep(2_000)]).then(() => finish());
+        void Promise.race([gatewayExitPromise, sleep(2_000)]).then(() => finish('self-update'));
         return;
       }
-      const err = new Error(`Bridge exited unexpectedly (code=${code}, signal=${signal})`);
+      const err = new Error(`桥接服务意外退出（code=${code}, signal=${signal}）`);
       logError(err.message);
       terminateChildren(false);
       void Promise.race([gatewayExitPromise, sleep(2_000)]).then(() => finish(err));
@@ -384,7 +643,7 @@ async function runStartOnce(configPath: string, logger?: ServiceFileLogger): Pro
     void gatewayExitPromise.then(({ code, signal }) => {
       if (shuttingDown) return;
       shuttingDown = true;
-      const err = new Error(`Gateway exited unexpectedly (code=${code}, signal=${signal})`);
+      const err = new Error(`QQ 网关意外退出（code=${code}, signal=${signal}）`);
       logError(err.message);
       terminateChildren(false);
       void Promise.race([bridgeExitPromise, sleep(2_000)]).then(() => finish(err));
@@ -413,6 +672,64 @@ async function installAntigravityMcp(
   await rename(`${mcpFile}.next`, mcpFile);
 }
 
+async function configureOrPrintMediaMcp(options: {
+  config: Pick<ResolvedPluginConfig, 'configPath' | 't3'>;
+  autoInstall: boolean;
+  providerInstanceId?: string;
+  threadId?: string;
+}): Promise<void> {
+  const publishEntry = getSiblingEntry('publish');
+  const mcpServerEntry = { command: process.execPath, args: [publishEntry, options.config.configPath] };
+  const t3Home = options.config.t3.home || process.env.T3CODE_HOME || join(homedir(), '.t3');
+
+  if (options.autoInstall) {
+    if (options.providerInstanceId?.startsWith('antigravity')) {
+      const mcpFile = join(
+        t3Home,
+        'userdata',
+        'providers',
+        'antigravity',
+        digest(options.providerInstanceId),
+        'config',
+        'mcp_config.json',
+      );
+      await installAntigravityMcp(mcpFile, mcpServerEntry);
+      console.log(`已自动将 "qqbot-media" MCP 服务注册到：${mcpFile}`);
+    } else {
+      const agyRoot = join(t3Home, 'userdata', 'providers', 'antigravity');
+      const agyDirs = await readdir(agyRoot, { withFileTypes: true })
+        .then(entries => entries.filter(e => e.isDirectory()).map(e => e.name))
+        .catch(() => [] as string[]);
+      if (!options.threadId && agyDirs.length === 1) {
+        const mcpFile = join(agyRoot, agyDirs[0], 'config', 'mcp_config.json');
+        await installAntigravityMcp(mcpFile, mcpServerEntry);
+        console.log(`已自动将 "qqbot-media" MCP 服务注册到：${mcpFile}`);
+      } else {
+        if (!options.threadId && agyDirs.length > 1) {
+          console.log(
+            `\n在 ${agyRoot} 下检测到 ${agyDirs.length} 个 Antigravity Provider 实例。请搭配 --thread <会话ID> 与 --install-media-mcp 自动注册到指定实例，或手动添加下方配置：`,
+          );
+        } else {
+          console.log('\n请按你的 Provider 类型手动注册 "qqbot-media" MCP 服务：');
+        }
+        console.log('\nClaude Code / JSON 格式 MCP 客户端：');
+        console.log(JSON.stringify({ mcpServers: { 'qqbot-media': mcpServerEntry } }, null, 2));
+        console.log('\nCodex CLI（~/.codex/config.toml）：');
+        console.log(`[mcp_servers.qqbot-media]`);
+        console.log(`command = ${JSON.stringify(mcpServerEntry.command)}`);
+        console.log(`args = ${JSON.stringify(mcpServerEntry.args)}`);
+      }
+    }
+  } else {
+    console.log('\n可选：如需让 AI 代理将图片/文件回传到 QQ，可带 --install-media-mcp 重新运行 bind，或手动添加下方 MCP 配置：');
+    console.log(JSON.stringify({ mcpServers: { 'qqbot-media': mcpServerEntry } }, null, 2));
+    console.log('\nCodex CLI（~/.codex/config.toml）：');
+    console.log(`[mcp_servers.qqbot-media]`);
+    console.log(`command = ${JSON.stringify(mcpServerEntry.command)}`);
+    console.log(`args = ${JSON.stringify(mcpServerEntry.args)}`);
+  }
+}
+
 async function cmdBind(configPath: string, flags: Map<string, string | boolean>): Promise<void> {
   const scope = (getOptionalStringFlag(flags, 'scope') ?? '').trim();
   const workspaceFlag = (getOptionalStringFlag(flags, 'workspace') ?? '').trim();
@@ -420,10 +737,10 @@ async function cmdBind(configPath: string, flags: Map<string, string | boolean>)
   const installMediaMcp = flags.get('install-media-mcp') === true;
 
   if (!scope) {
-    throw new Error('Missing --scope (example: --scope c2c:<user_openid> or --scope group:<group_openid>)');
+    throw new Error('缺少必填参数 --scope（例如：--scope c2c:<user_openid> 或 --scope group:<group_openid>）。');
   }
   if (!threadId && !workspaceFlag) {
-    throw new Error('Provide either --thread <threadId> or --workspace <path>');
+    throw new Error('请至少提供 --workspace <项目目录> 或 --thread <会话ID> 之一。');
   }
   const scopeHash = scopeToHash(scope);
 
@@ -451,10 +768,10 @@ async function cmdBind(configPath: string, flags: Map<string, string | boolean>)
       const snap = await observer.read(threadId);
       const project = projects.find(row => row.id === snap.thread.projectId);
       if (!project) {
-        throw new Error(`Thread "${threadId}" does not match any registered T3 project`);
+        throw new Error(`会话 "${threadId}" 未匹配到任何已在 T3 Code 注册的项目。`);
       }
       if (resolvedWorkspace && !samePath(project.workspaceRoot, resolvedWorkspace)) {
-        throw new Error(`Thread "${threadId}" belongs to "${project.workspaceRoot}", not "${resolvedWorkspace}"`);
+        throw new Error(`会话 "${threadId}" 属于工作区 "${project.workspaceRoot}"，与指定的 "${resolvedWorkspace}" 不一致。`);
       }
       resolvedWorkspace = project.workspaceRoot;
       providerInstanceId = snap.thread.providerInstanceId;
@@ -462,7 +779,7 @@ async function cmdBind(configPath: string, flags: Map<string, string | boolean>)
       const project = projects.find(row => samePath(row.workspaceRoot, resolvedWorkspace));
       if (!project) {
         throw new Error(
-          `Workspace "${resolvedWorkspace}" is not registered in T3 Code. Open/register it in T3 Code first.`,
+          `工作区 "${resolvedWorkspace}" 尚未在 T3 Code 中注册。请先在 T3 Code 中打开该项目后再执行绑定。`,
         );
       }
       resolvedWorkspace = project.workspaceRoot;
@@ -495,86 +812,46 @@ async function cmdBind(configPath: string, flags: Map<string, string | boolean>)
   const tmpConfig = `${config.configPath}.next`;
   await writeFile(tmpConfig, JSON.stringify(rawJson, null, 2) + '\n', 'utf8');
   await rename(tmpConfig, config.configPath);
-  console.log(`Updated binding in ${config.configPath}:`);
-  console.log(`  scope:     ${scope}`);
-  console.log(`  workspace: ${resolvedWorkspace}`);
-  console.log(`  threadId:  ${threadId || '(auto-create on first message)'}`);
+  console.log(`已更新绑定配置：${config.configPath}`);
+  console.log(`  QQ 会话 (scope)：   ${scope}`);
+  console.log(`  工作区 (workspace)：${resolvedWorkspace}`);
+  console.log(`  主会话 (threadId)： ${threadId || '（首次聊天自动创建）'}`);
 
-  const publishEntry = getSiblingEntry('publish');
-  const mcpServerEntry = { command: process.execPath, args: [publishEntry, config.configPath] };
-  const t3Home = config.t3.home || process.env.T3CODE_HOME || join(homedir(), '.t3');
-
-  if (installMediaMcp) {
-    if (providerInstanceId?.startsWith('antigravity')) {
-      const mcpFile = join(
-        t3Home,
-        'userdata',
-        'providers',
-        'antigravity',
-        digest(providerInstanceId),
-        'config',
-        'mcp_config.json',
-      );
-      await installAntigravityMcp(mcpFile, mcpServerEntry);
-      console.log(`Registered "qqbot-media" MCP server in ${mcpFile}`);
-    } else {
-      // Check if Antigravity provider dirs exist when --thread was not specified
-      const agyRoot = join(t3Home, 'userdata', 'providers', 'antigravity');
-      const agyDirs = await readdir(agyRoot, { withFileTypes: true })
-        .then(entries => entries.filter(e => e.isDirectory()).map(e => e.name))
-        .catch(() => [] as string[]);
-      if (!threadId && agyDirs.length === 1) {
-        const mcpFile = join(agyRoot, agyDirs[0], 'config', 'mcp_config.json');
-        await installAntigravityMcp(mcpFile, mcpServerEntry);
-        console.log(`Registered "qqbot-media" MCP server in ${mcpFile}`);
-      } else {
-        if (!threadId && agyDirs.length > 1) {
-          console.log(
-            `\nDetected ${agyDirs.length} Antigravity provider instances under ${agyRoot}. Pass --thread <threadId> with --install-media-mcp to register automatically for that thread's provider, or configure manually:`,
-          );
-        } else {
-          console.log('\nRegister the "qqbot-media" MCP server for your provider:');
-        }
-        console.log('\nClaude Code / JSON-based MCP clients:');
-        console.log(JSON.stringify({ mcpServers: { 'qqbot-media': mcpServerEntry } }, null, 2));
-        console.log('\nCodex CLI (~/.codex/config.toml):');
-        console.log(`[mcp_servers.qqbot-media]`);
-        console.log(`command = ${JSON.stringify(mcpServerEntry.command)}`);
-        console.log(`args = ${JSON.stringify(mcpServerEntry.args)}`);
-      }
-    }
-  } else {
-    console.log('\nOptional: re-run with --install-media-mcp or add this MCP server so your T3 agent can send files to QQ:');
-    console.log(JSON.stringify({ mcpServers: { 'qqbot-media': mcpServerEntry } }, null, 2));
-  }
-  console.log('\nRestart the bridge to activate the updated binding.');
+  await configureOrPrintMediaMcp({
+    config,
+    autoInstall: installMediaMcp,
+    providerInstanceId,
+    threadId: threadId || undefined,
+  });
+  console.log('\n请重启桥接或后台守护服务（如 t3-qqbot service restart）使新绑定生效。');
+  console.log('如已打开 T3 会话，请重启或新开会话以刷新 qqbot_send_media MCP 缓存。');
 }
 
 async function cmdDoctor(configPath: string): Promise<void> {
   const major = Number(process.versions.node.split('.')[0]);
   console.log(
-    `[1/6] Node.js: v${process.versions.node} (${process.platform}/${process.arch}) ${major >= 24 ? 'OK' : 'NEEDS >= 24'}`,
+    `[1/6] Node.js 版本：v${process.versions.node}（${process.platform}/${process.arch}）${major >= 24 ? '正常' : '需要 >= 24'}`,
   );
-  if (major < 24) throw new Error('Node.js 24+ is required');
+  if (major < 24) throw new Error('需要 Node.js 24.0.0 或更高版本。');
 
   const config = await loadConfig(configPath);
-  console.log(`[2/6] Config loaded: ${config.configPath} (${config.bindings.length} binding(s))`);
+  console.log(`[2/6] 配置文件加载成功：${config.configPath}（共 ${config.bindings.length} 条绑定）`);
 
   await loadCredentials(config);
-  console.log('[3/6] Credentials loaded: OK (local check only; QQ OpenAPI & IP whitelist verified on gateway connect)');
+  console.log('[3/6] 本地凭据校验通过（仅校验本地非空与非占位符；AppID/AppSecret 与公网 IP 白名单在启动网关时验证）');
 
   const t3Cli = new T3Cli(config.t3);
   const resolvedCli = await t3Cli.resolve();
   console.log(
-    `[4/6] T3 CLI resolved: ${resolvedCli.executable}${resolvedCli.prefix.length ? ' ' + resolvedCli.prefix.join(' ') : ''}`,
+    `[4/6] T3 CLI 解析成功：${resolvedCli.executable}${resolvedCli.prefix.length ? ' ' + resolvedCli.prefix.join(' ') : ''}`,
   );
 
   const probe = await fetch(config.t3.origin, { signal: AbortSignal.timeout(3_000) }).catch(() => null);
   if (!probe?.ok) {
-    throw new Error(`T3 Code server is unreachable at ${config.t3.origin}. Start T3 Code first.`);
+    throw new Error(`无法连接本地 T3 Code 服务（${config.t3.origin}）。请先启动 T3 Code，或检查 config.json 中的 t3.origin。`);
   }
   await probe.body?.cancel();
-  console.log(`[5/6] T3 Code server reachable: ${config.t3.origin}`);
+  console.log(`[5/6] T3 Code 本地服务可达：${config.t3.origin}`);
 
   const observer = new Observer(
     config.t3.origin,
@@ -590,18 +867,36 @@ async function cmdDoctor(configPath: string): Promise<void> {
 
   try {
     if (config.bindings.length === 0) {
-      console.log('      Warning: 0 bindings configured. Run `bind` after capturing your scope from logs.');
-    }
-    for (const binding of config.bindings) {
-      if (binding.threadId) {
-        const snap = await observer.read(binding.threadId);
-        console.log(
-          `      Binding ${binding.rawScope} -> thread ${binding.threadId} (project=${snap.thread.projectId}, items=${snap.thread.itemCount}) OK`,
-        );
-      } else {
-        console.log(
-          `      Binding ${binding.rawScope} -> workspace ${binding.workspace} (auto-create thread on first message) OK`,
-        );
+      console.log('      提示：当前尚未配置任何会话绑定。请先启动服务获取 scope，再运行 "t3-qqbot bind" 完成绑定。');
+    } else {
+      const hasWorkspaceOnlyBinding = config.bindings.some(b => !b.threadId);
+      const registeredProjects = hasWorkspaceOnlyBinding
+        ? (await observer.call<{ projects: ProjectListItem[] }>('t3_project_list', { limit: 100 })).projects ?? []
+        : [];
+
+      for (const binding of config.bindings) {
+        if (binding.threadId) {
+          const snap = await observer.read(binding.threadId);
+          console.log(
+            `      绑定 ${binding.rawScope} -> 会话 ${binding.threadId}（project=${snap.thread.projectId}, items=${snap.thread.itemCount}）正常`,
+          );
+        } else {
+          const wsStat = await stat(binding.workspace).catch(() => null);
+          if (!wsStat || !wsStat.isDirectory()) {
+            throw new Error(
+              `绑定 ${binding.rawScope} 的工作区目录不存在或不是有效目录：${binding.workspace}。请检查路径或重新运行 "t3-qqbot bind"。`,
+            );
+          }
+          const matchedProject = registeredProjects.find(row => samePath(row.workspaceRoot, binding.workspace));
+          if (!matchedProject) {
+            throw new Error(
+              `绑定 ${binding.rawScope} 的工作区尚未在 T3 Code 中注册：${binding.workspace}。请先在 T3 Code 中打开该项目，或运行 "t3-qqbot bind" 重新绑定。`,
+            );
+          }
+          console.log(
+            `      绑定 ${binding.rawScope} -> 工作区 ${binding.workspace}（已注册于 T3 Code，首次聊天自动新建会话）正常`,
+          );
+        }
       }
     }
 
@@ -613,7 +908,7 @@ async function cmdDoctor(configPath: string): Promise<void> {
     try {
       const attachment = await observer.upload(probePng, 'doctor-check.png', 'image/png');
       await observer.call('t3_attachment_discard', { attachmentId: attachment.id });
-      console.log('[6/6] T3 native attachment upload & discard round-trip: OK');
+      console.log('[6/6] T3 原生附件上传与回收回环测试：正常');
     } finally {
       await unlink(probePng).catch(() => {});
     }
@@ -621,7 +916,7 @@ async function cmdDoctor(configPath: string): Promise<void> {
     await observer.close().catch(() => {});
   }
 
-  console.log('\nAll checks passed.');
+  console.log('\n全部 6 项体检均已通过。');
 }
 
 async function runSibling(entry: 'bridge' | 'gateway', args: string[]): Promise<void> {
@@ -645,8 +940,17 @@ async function runSibling(entry: 'bridge' | 'gateway', args: string[]): Promise<
     child.once('exit', (code, signal) => {
       process.off('SIGINT', forwardSignal);
       process.off('SIGTERM', forwardSignal);
-      if (code === 0 || (shuttingDown && signal)) resolveDone();
-      else rejectDone(new Error(`${entry} exited abnormally (code=${code}, signal=${signal})`));
+      if (code === 0 || (shuttingDown && signal)) {
+        resolveDone();
+        return;
+      }
+      if (entry === 'bridge' && code === SELF_UPDATE_EXIT_CODE) {
+        console.info(`更新已完成，请重新启动 bridge 进程生效（退出码 ${SELF_UPDATE_EXIT_CODE}）。`);
+        process.exitCode = SELF_UPDATE_EXIT_CODE;
+        resolveDone();
+        return;
+      }
+      rejectDone(new Error(`${entry} 进程异常退出（code=${code}, signal=${signal}）`));
     });
   });
 }
@@ -658,10 +962,23 @@ async function main(): Promise<void> {
     console.log(`t3-code-qqbot v${APP_VERSION}`);
     return;
   }
-  if (!command || command === 'help' || flags.get('help') === true) {
+  if (!command) {
     printHelp();
     return;
   }
+  if (command === 'help') {
+    printHelp(positional[1]);
+    return;
+  }
+  if (flags.get('help') === true) {
+    printHelp(command);
+    return;
+  }
+
+  if (!COMMAND_ALLOWED_FLAGS[command]) {
+    throw new Error(`未知命令 "${command}"。请运行 "t3-qqbot --help" 查看可用命令列表。`);
+  }
+  validateCommandFlags(command, flags);
 
   const configFlag = getOptionalStringFlag(flags, 'config');
   const configPath = resolve(configFlag ?? (process.env.T3_QQBOT_CONFIG || 'config.json'));
@@ -684,18 +1001,22 @@ async function main(): Promise<void> {
       const key = positional[2];
       const value = positional[3];
       if (!key || value === undefined) {
-        throw new Error('Usage: t3-qqbot config set <key> <value> [--config <path>]');
+        throw new Error('用法：t3-qqbot config set <配置键> <值> [--config <路径>]');
       }
       await runConfigSet(configPath, key, value);
       return;
     }
     if (sub !== undefined) {
-      throw new Error(`Unknown config subcommand "${sub}". Usage: t3-qqbot config [show|set <key> <value>] [--config <path>]`);
+      throw new Error(`未知的 config 子命令 "${sub}"。用法：t3-qqbot config [show|set <配置键> <值>] [--config <路径>]`);
     }
     await runConfigMenu({
       configPath,
       cliEntry: import.meta.filename,
       runDoctor: cmdDoctor,
+      configureMediaMcp: async ({ configPath: cfgPath, autoInstall }) => {
+        const cfg = await loadConfig(cfgPath);
+        await configureOrPrintMediaMcp({ config: cfg, autoInstall });
+      },
     });
     return;
   }
@@ -722,7 +1043,7 @@ async function main(): Promise<void> {
   }
   if (command === 'recover') {
     const runId = positional[1];
-    if (!runId) throw new Error('Usage: recover <runId> [--config <path>]');
+    if (!runId) throw new Error('用法：t3-qqbot recover <runId> [--config <路径>]');
     await runSibling('bridge', [configPath, '--recover', runId]);
     return;
   }
@@ -734,13 +1055,11 @@ async function main(): Promise<void> {
     await cmdDoctor(configPath);
     return;
   }
-
-  throw new Error(`Unknown command "${command}". Run with --help to see available commands.`);
 }
 
 if (isMainModule(import.meta.url)) {
   main().catch(error => {
-    console.error('Error:', error instanceof Error ? error.message : String(error));
+    console.error('错误：', error instanceof Error ? error.message : String(error));
     process.exit(1);
   });
 }

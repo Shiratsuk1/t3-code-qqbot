@@ -52,27 +52,45 @@ async function createSizedFile(dir, name, sizeBytes, header) {
   return filePath;
 }
 
-const workDir = await mkdtemp(join(tmpdir(), 't3-qqbot-live-verify-'));
-const t3Cli = new T3Cli({ origin, executable: 'auto', prefix: [], env: {} });
-const observer = new Observer(
-  origin,
-  () =>
-    t3Cli.issueSession({
-      scopes: ['orchestration:read', 'orchestration:operate'],
-      subject: 'mcp-client',
-      ttl: '5m',
-      label: 'T3 QQBot live contract verification',
-    }),
-  id => t3Cli.revokeSession(id),
-);
+async function main() {
+  const workDir = await mkdtemp(join(tmpdir(), 't3-qqbot-live-verify-'));
+  const t3Cli = new T3Cli({ origin, executable: 'auto', prefix: [], env: {} });
+  const observer = new Observer(
+    origin,
+    () =>
+      t3Cli.issueSession({
+        scopes: ['orchestration:read', 'orchestration:operate'],
+        subject: 'mcp-client',
+        ttl: '5m',
+        label: 'T3 QQBot live contract verification',
+      }),
+    id => t3Cli.revokeSession(id),
+  );
 
-try {
-  // [1/6] Local T3 server reachability + CLI resolution
-  const probe = await fetch(origin, { signal: AbortSignal.timeout(3_000) });
-  await probe.body?.cancel();
-  assert.equal(probe.ok, true, `T3 server unreachable at ${origin} (HTTP ${probe.status})`);
-  const resolvedCli = await t3Cli.resolve();
-  console.log(`[1/6] T3 服务可达 (${origin})，CLI 解析成功: ${resolvedCli.executable}`);
+  try {
+    // [1/6] Local T3 server reachability + CLI resolution
+    let probe;
+    try {
+      probe = await fetch(origin, { signal: AbortSignal.timeout(3_000) });
+    } catch (error) {
+      const cause = error && typeof error === 'object' && 'cause' in error ? error.cause : undefined;
+      const reason =
+        (cause && typeof cause === 'object' && 'code' in cause && cause.code) ||
+        (error instanceof Error ? error.message : String(error));
+      console.error(
+        `错误：无法连接本地 T3 Code 服务（${origin}，原因：${reason}）。请先启动 T3 Code，或使用 --origin <地址> 指定实际监听地址。`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+    await probe.body?.cancel();
+    if (!probe.ok) {
+      console.error(`错误：本地 T3 Code 服务返回异常状态（${origin}，HTTP ${probe.status}）。请检查服务状态后重试。`);
+      process.exitCode = 1;
+      return;
+    }
+    const resolvedCli = await t3Cli.resolve();
+    console.log(`[1/6] T3 服务可达 (${origin})，CLI 解析成功: ${resolvedCli.executable}`);
 
   // [2/6] Real MCP contract check
   const { projects } = await observer.call('t3_project_list', { limit: 10 });
@@ -246,7 +264,10 @@ try {
   console.log('[6/6] 出站 safeArtifact 真实文件系统矩阵通过 (IMAGE=1 / VIDEO=2(16 MiB) / VOICE=3 / >100 MiB 精确拒收)');
 
   console.log('\n全部 6 项真实环境契约实证通过！');
-} finally {
-  await observer.close().catch(() => {});
-  await rm(workDir, { recursive: true, force: true }).catch(() => {});
+  } finally {
+    await observer.close().catch(() => {});
+    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
+
+await main();

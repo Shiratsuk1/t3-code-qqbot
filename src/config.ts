@@ -81,6 +81,27 @@ export function isSameOrInsidePath(
   return Boolean(rel) && rel !== '..' && !rel.startsWith('..' + pathImpl.sep) && !pathImpl.isAbsolute(rel);
 }
 
+export function isPlaceholderValue(value: string | undefined): boolean {
+  if (!value) return false;
+  const trimmed = value.trim();
+  return /^(REPLACE_WITH_|YOUR_)/i.test(trimmed);
+}
+
+export function isPlaceholderScope(scope: string): boolean {
+  const trimmed = scope.trim();
+  const body = trimmed.replace(/^(c2c|group):/i, '');
+  return isPlaceholderValue(trimmed) || isPlaceholderValue(body);
+}
+
+export function isHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function scopeToHash(scope: string): string {
   const trimmed = scope.trim();
   if (/^sha256:[a-f0-9]{64}$/i.test(trimmed)) {
@@ -88,7 +109,12 @@ export function scopeToHash(scope: string): string {
   }
   if (!/^(c2c|group):.+$/i.test(trimmed)) {
     throw new Error(
-      `Invalid binding scope "${scope}". Expected "c2c:<user_openid>", "group:<group_openid>", or "sha256:<64-hex>".`,
+      `无效的绑定 scope "${scope}"。应为 "c2c:<user_openid>"、"group:<group_openid>" 或 "sha256:<64位十六进制>"。`,
+    );
+  }
+  if (isPlaceholderScope(trimmed)) {
+    throw new Error(
+      `绑定 scope "${trimmed}" 仍为占位符，请运行 "t3-qqbot bind" 绑定真实的 QQ openid。`,
     );
   }
   return digest(trimmed);
@@ -101,50 +127,62 @@ function resolveRelative(baseDir: string, maybeRelative: string): string {
 export function parseConfig(raw: RawPluginConfig, configPath: string): ResolvedPluginConfig {
   const absConfigPath = resolve(configPath);
   const configDir = dirname(absConfigPath);
-  if (!raw || typeof raw !== 'object') {
-    throw new Error('Config must be a JSON object');
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('配置文件必须是 JSON 对象。');
   }
-  if (!raw.stateDir || typeof raw.stateDir !== 'string') {
-    throw new Error('Config requires "stateDir"');
+  if (typeof raw.stateDir !== 'string' || !raw.stateDir.trim()) {
+    throw new Error('配置缺少有效的 "stateDir"（不能为空）。');
   }
-  if (!raw.t3?.origin || typeof raw.t3.origin !== 'string') {
-    throw new Error('Config requires "t3.origin"');
+  if (!raw.t3 || typeof raw.t3 !== 'object' || Array.isArray(raw.t3)) {
+    throw new Error('配置缺少有效的 "t3" 对象。');
   }
-  if (!isLoopbackOrigin(raw.t3.origin)) {
-    throw new Error(`Config "t3.origin" must target loopback (127.0.0.1 / localhost / ::1), got: ${raw.t3.origin}`);
+  if (!raw.t3.origin || typeof raw.t3.origin !== 'string' || !raw.t3.origin.trim()) {
+    throw new Error('配置缺少 "t3.origin"。');
+  }
+  if (!isLoopbackOrigin(raw.t3.origin.trim())) {
+    throw new Error(`配置项 "t3.origin" 必须指向本机回环地址（127.0.0.1 / localhost / ::1），当前为：${raw.t3.origin}`);
+  }
+  if (raw.t3.env !== undefined && (typeof raw.t3.env !== 'object' || raw.t3.env === null || Array.isArray(raw.t3.env))) {
+    throw new Error('配置项 "t3.env" 必须是键值对对象（不能是数组或空值）。');
   }
   const port = raw.bridge?.port ?? 18773;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Invalid bridge port: ${port}`);
+    throw new Error(`无效的桥接监听端口 bridge.port：${port}（应为 1-65535 之间的整数）。`);
   }
   const host = raw.bridge?.host ?? '127.0.0.1';
   if (!LOOPBACK_HOSTS.has(host)) {
-    throw new Error(`Bridge host must be loopback for security, got: ${host}`);
+    throw new Error(`出于安全考虑，桥接监听地址 bridge.host 必须为本机回环地址（127.0.0.1 / localhost / ::1），当前为：${host}`);
   }
   const maxMessageChars = raw.bridge?.maxMessageChars ?? 1600;
   if (!Number.isInteger(maxMessageChars) || maxMessageChars < 100 || maxMessageChars > 4000) {
-    throw new Error(`Invalid bridge.maxMessageChars (${maxMessageChars}); expected integer between 100 and 4000`);
+    throw new Error(`无效的 bridge.maxMessageChars（${maxMessageChars}）；应为 100 到 4000 之间的整数。`);
   }
   if (raw.bridge?.enableStreaming !== undefined && typeof raw.bridge.enableStreaming !== 'boolean') {
-    throw new Error(`Invalid bridge.enableStreaming (${String(raw.bridge.enableStreaming)}); expected boolean`);
+    throw new Error(`无效的 bridge.enableStreaming（${String(raw.bridge.enableStreaming)}）；应为布尔值 true 或 false。`);
   }
   const rawBindings = Array.isArray(raw.bindings) ? raw.bindings : [];
   const bindings: ResolvedBinding[] = rawBindings.map((binding, index) => {
-    if (!binding || typeof binding.scope !== 'string' || !binding.scope.trim()) {
-      throw new Error(`Binding #${index} is missing "scope"`);
+    if (!binding || typeof binding !== 'object' || typeof binding.scope !== 'string' || !binding.scope.trim()) {
+      throw new Error(`第 ${index + 1} 条绑定配置缺少 "scope"。`);
+    }
+    const trimmedScope = binding.scope.trim();
+    if (isPlaceholderScope(trimmedScope)) {
+      throw new Error(
+        `第 ${index + 1} 条绑定配置仍包含占位符 scope "${trimmedScope}"，请运行 "t3-qqbot bind" 绑定真实的 QQ openid。`,
+      );
     }
     if (typeof binding.workspace !== 'string' || !binding.workspace.trim()) {
-      throw new Error(`Binding #${index} (${binding.scope}) is missing "workspace"`);
+      throw new Error(`第 ${index + 1} 条绑定配置（${trimmedScope}）缺少 "workspace"。`);
     }
     const threadId =
       typeof binding.threadId === 'string' &&
       binding.threadId.trim() &&
-      !binding.threadId.startsWith('REPLACE_WITH_')
+      !isPlaceholderValue(binding.threadId)
         ? binding.threadId.trim()
         : undefined;
     return {
-      rawScope: binding.scope.trim(),
-      scopeHash: scopeToHash(binding.scope),
+      rawScope: trimmedScope,
+      scopeHash: scopeToHash(trimmedScope),
       workspace: resolveRelative(configDir, binding.workspace.trim()),
       threadId,
       modelSelection: binding.modelSelection,
@@ -152,6 +190,9 @@ export function parseConfig(raw: RawPluginConfig, configPath: string): ResolvedP
   });
 
   const bridgeUrl = raw.gateway?.bridgeUrl?.trim() || `http://${host === '::1' ? '[::1]' : host}:${port}/events`;
+  if (!isHttpUrl(bridgeUrl)) {
+    throw new Error(`无效的 gateway.bridgeUrl（"${bridgeUrl}"）；必须为合法的 http:// 或 https:// 地址。`);
+  }
 
   const configuredHosts =
     Array.isArray(raw.attachmentHosts) && raw.attachmentHosts.length > 0
@@ -160,16 +201,19 @@ export function parseConfig(raw: RawPluginConfig, configPath: string): ResolvedP
   for (const hostPattern of configuredHosts) {
     if (!isValidAttachmentHostPattern(hostPattern)) {
       throw new Error(
-        `Invalid attachmentHosts entry "${hostPattern}". Use an exact HTTPS hostname or safe subdomain wildcard like "*.nt.qq.com".`,
+        `无效的 attachmentHosts 条目 "${hostPattern}"。请填写精确的 HTTPS 域名或安全子域通配符（如 "*.nt.qq.com"）。`,
       );
     }
   }
   const configuredHostSet = new Set(configuredHosts);
-  // Upgrade legacy configs that still carry the old auto-generated 4-host default list
+  // Upgrade legacy configs that still carry ONLY the exact old auto-generated 4-host default list
   // to the default SSRF-guarded open HTTPS mode (empty allowlist), while preserving
-  // deliberately tightened custom allowlists (e.g. a single specific host).
+  // any customized allowlists (even those that extend the legacy 4 hosts with extra domains).
+  const isExactLegacyDefault =
+    configuredHosts.length === LEGACY_DEFAULT_ATTACHMENT_HOSTS.length &&
+    LEGACY_DEFAULT_ATTACHMENT_HOSTS.every(legacyHost => configuredHostSet.has(legacyHost));
   const attachmentHosts =
-    configuredHosts.length === 0 || LEGACY_DEFAULT_ATTACHMENT_HOSTS.every(host => configuredHostSet.has(host))
+    configuredHosts.length === 0 || isExactLegacyDefault
       ? [...DEFAULT_ATTACHMENT_HOSTS]
       : configuredHosts;
 
@@ -182,7 +226,7 @@ export function parseConfig(raw: RawPluginConfig, configPath: string): ResolvedP
   ): number => {
     const resolved = value ?? fallback;
     if (!Number.isInteger(resolved) || resolved < min || resolved > max) {
-      throw new Error(`Invalid ${label} (${resolved}); expected integer between ${min} and ${max}`);
+      throw new Error(`无效的配置项 ${label}（${resolved}）；应为 ${min} 到 ${max} 之间的整数。`);
     }
     return resolved;
   };
@@ -200,7 +244,7 @@ export function parseConfig(raw: RawPluginConfig, configPath: string): ResolvedP
           raw.attachments.maxOutboundBytes,
           100 * 1024 * 1024,
           1024 * 1024,
-          500 * 1024 * 1024,
+          100 * 1024 * 1024,
           'attachments.maxOutboundBytes',
         )
       : undefined;
@@ -225,6 +269,11 @@ export function parseConfig(raw: RawPluginConfig, configPath: string): ResolvedP
     1_800_000,
     'attachments.downloadTotalTimeoutMs',
   );
+  if (downloadTotalTimeoutMs < downloadIdleTimeoutMs) {
+    throw new Error(
+      `配置项 attachments.downloadTotalTimeoutMs（${downloadTotalTimeoutMs}ms）不能小于 attachments.downloadIdleTimeoutMs（${downloadIdleTimeoutMs}ms）。`,
+    );
+  }
   const uploadTimeoutMs = parseBoundedInt(
     raw.attachments?.uploadTimeoutMs,
     DEFAULT_UPLOAD_TIMEOUT_MS,
@@ -236,14 +285,14 @@ export function parseConfig(raw: RawPluginConfig, configPath: string): ResolvedP
   return {
     configPath: absConfigPath,
     configDir,
-    stateDir: resolveRelative(configDir, raw.stateDir),
-    credentialsFile: raw.credentialsFile ? resolveRelative(configDir, raw.credentialsFile) : undefined,
+    stateDir: resolveRelative(configDir, raw.stateDir.trim()),
+    credentialsFile: raw.credentialsFile?.trim() ? resolveRelative(configDir, raw.credentialsFile.trim()) : undefined,
     t3: {
       origin: raw.t3.origin.trim(),
       executable: raw.t3.executable?.trim() || 'auto',
       prefix: Array.isArray(raw.t3.prefix) ? raw.t3.prefix.map(String) : [],
-      env: raw.t3.env && typeof raw.t3.env === 'object' ? { ...raw.t3.env } : {},
-      home: raw.t3.home ? resolveRelative(configDir, raw.t3.home) : undefined,
+      env: raw.t3.env ? { ...raw.t3.env } : {},
+      home: raw.t3.home?.trim() ? resolveRelative(configDir, raw.t3.home.trim()) : undefined,
       muteMobileCompletionThreadId: raw.t3.muteMobileCompletionThreadId?.trim() || undefined,
     },
     bridge: {
@@ -282,14 +331,21 @@ export async function loadConfig(configPath: string): Promise<ResolvedPluginConf
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       const friendly = new Error(
-        `Config file not found: ${absPath}. Run "t3-qqbot init" or pass "--config <path>".`,
+        `未找到配置文件：${absPath}。请先运行 "t3-qqbot init" 初始化，或通过 "--config <路径>" 指定配置文件。`,
       ) as NodeJS.ErrnoException;
       friendly.code = 'ENOENT';
       throw friendly;
     }
     throw error;
   }
-  const parsed = JSON.parse(rawText.replace(/^\uFEFF/, '')) as RawPluginConfig;
+  let parsed: RawPluginConfig;
+  try {
+    parsed = JSON.parse(rawText.replace(/^\uFEFF/, '')) as RawPluginConfig;
+  } catch (error) {
+    throw new Error(
+      `配置文件 JSON 格式损坏（${absPath}）：${error instanceof Error ? error.message : String(error)}。可手动修复或运行 "t3-qqbot init --force" 重置。`,
+    );
+  }
   return parseConfig(parsed, absPath);
 }
 
@@ -311,11 +367,15 @@ export type ResolvedGatewayOnlyConfig = {
  */
 export async function loadGatewayConfig(configPath?: string): Promise<ResolvedGatewayOnlyConfig> {
   if (!configPath) {
+    const bridgeUrl = process.env.QQ_BRIDGE_URL?.trim() || 'http://127.0.0.1:18773/events';
+    if (!isHttpUrl(bridgeUrl)) {
+      throw new Error(`无效的 QQ_BRIDGE_URL（"${bridgeUrl}"）；必须为合法的 http:// 或 https:// 地址。`);
+    }
     return {
       configPath: '',
       configDir: process.cwd(),
       gateway: {
-        bridgeUrl: process.env.QQ_BRIDGE_URL?.trim() || 'http://127.0.0.1:18773/events',
+        bridgeUrl,
         requireMentionInGroup: true,
         stripPrefix: '',
       },
@@ -323,16 +383,39 @@ export async function loadGatewayConfig(configPath?: string): Promise<ResolvedGa
   }
   const absPath = resolve(configPath);
   const configDir = dirname(absPath);
-  const rawText = await readFile(absPath, 'utf8');
-  const raw = JSON.parse(rawText.replace(/^\uFEFF/, '')) as Partial<RawPluginConfig>;
-  if (!raw || typeof raw !== 'object') {
-    throw new Error('Config must be a JSON object');
+  let rawText: string;
+  try {
+    rawText = await readFile(absPath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      const friendly = new Error(
+        `未找到网关配置文件：${absPath}。请检查 "--config <路径>" 或先运行 "t3-qqbot init"。`,
+      ) as NodeJS.ErrnoException;
+      friendly.code = 'ENOENT';
+      throw friendly;
+    }
+    throw error;
+  }
+  let raw: Partial<RawPluginConfig>;
+  try {
+    raw = JSON.parse(rawText.replace(/^\uFEFF/, '')) as Partial<RawPluginConfig>;
+  } catch (error) {
+    throw new Error(
+      `网关配置文件 JSON 格式损坏（${absPath}）：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('网关配置文件必须是 JSON 对象。');
   }
   const host = raw.bridge?.host ?? '127.0.0.1';
   const port = raw.bridge?.port ?? 18773;
   const defaultBridgeUrl = `http://${host === '::1' ? '[::1]' : host}:${port}/events`;
+  const bridgeUrl = raw.gateway?.bridgeUrl?.trim() || defaultBridgeUrl;
+  if (!isHttpUrl(bridgeUrl)) {
+    throw new Error(`无效的 gateway.bridgeUrl（"${bridgeUrl}"）；必须为合法的 http:// 或 https:// 地址。`);
+  }
 
-  let credentialsFile = raw.credentialsFile ? resolveRelative(configDir, raw.credentialsFile) : undefined;
+  let credentialsFile = raw.credentialsFile?.trim() ? resolveRelative(configDir, raw.credentialsFile.trim()) : undefined;
   if (!credentialsFile) {
     const siblingCreds = join(configDir, 'credentials.json');
     const exists = await access(siblingCreds).then(() => true, () => false);
@@ -342,10 +425,10 @@ export async function loadGatewayConfig(configPath?: string): Promise<ResolvedGa
   return {
     configPath: absPath,
     configDir,
-    stateDir: raw.stateDir ? resolveRelative(configDir, raw.stateDir) : undefined,
+    stateDir: raw.stateDir?.trim() ? resolveRelative(configDir, raw.stateDir.trim()) : undefined,
     credentialsFile,
     gateway: {
-      bridgeUrl: raw.gateway?.bridgeUrl?.trim() || defaultBridgeUrl,
+      bridgeUrl,
       requireMentionInGroup: raw.gateway?.requireMentionInGroup ?? true,
       stripPrefix: raw.gateway?.stripPrefix ?? '',
     },
@@ -370,32 +453,56 @@ export async function loadCredentials(
   if (credentialsPath) {
     try {
       const raw = await readFile(credentialsPath, 'utf8');
-      fileCreds = JSON.parse(raw.replace(/^\uFEFF/, '')) as Partial<Credentials>;
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`凭据文件必须是 JSON 对象：${credentialsPath}。`);
+      }
+      fileCreds = parsed as Partial<Credentials>;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !explicitCredsFile && envHasAll) {
-        fileCreds = {};
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        if (!explicitCredsFile && envHasAll) {
+          fileCreds = {};
+        } else {
+          const envHint = requireBridgeSecret
+            ? 'QQ_APP_ID / QQ_APP_SECRET / QQ_BRIDGE_SECRET'
+            : 'QQ_APP_ID / QQ_APP_SECRET';
+          const friendly = new Error(
+            `未找到 QQ 机器人凭据文件：${credentialsPath}。请先运行 "t3-qqbot login"（扫码绑定）或 "t3-qqbot init" 初始化凭据，也可通过环境变量（${envHint}）提供。`,
+          ) as NodeJS.ErrnoException;
+          friendly.code = 'ENOENT';
+          throw friendly;
+        }
+      } else if (error instanceof SyntaxError) {
+        throw new Error(`凭据文件 JSON 格式损坏（${credentialsPath}）：${error.message}。请检查或重新运行 "t3-qqbot login"。`);
       } else {
         throw error;
       }
     }
   }
 
-  const appId = envAppId || fileCreds.appId?.trim() || '';
-  const appSecret = envAppSecret || fileCreds.appSecret?.trim() || '';
-  const bridgeSecret = envBridgeSecret || fileCreds.bridgeSecret?.trim() || '';
+  const appId = envAppId || (typeof fileCreds.appId === 'string' ? fileCreds.appId.trim() : '');
+  const appSecret = envAppSecret || (typeof fileCreds.appSecret === 'string' ? fileCreds.appSecret.trim() : '');
+  const bridgeSecret =
+    envBridgeSecret || (typeof fileCreds.bridgeSecret === 'string' ? fileCreds.bridgeSecret.trim() : '');
 
-  if (!appId || !appSecret || (requireBridgeSecret && !bridgeSecret)) {
-    const missing = requireBridgeSecret ? 'appId, appSecret, bridgeSecret' : 'appId, appSecret';
+  const missingFields: string[] = [];
+  if (!appId) missingFields.push('appId');
+  if (!appSecret) missingFields.push('appSecret');
+  if (requireBridgeSecret && !bridgeSecret) missingFields.push('bridgeSecret');
+  if (missingFields.length > 0) {
     throw new Error(
-      `Missing QQ Bot credentials (${missing}). Set them in credentials.json or environment variables.`,
+      `缺少 QQ 机器人凭据字段：${missingFields.join('、')}。请运行 "t3-qqbot login" 扫码绑定、编辑 credentials.json，或设置对应环境变量。`,
     );
   }
-  if (
-    appId.startsWith('REPLACE_WITH_') ||
-    appSecret.startsWith('REPLACE_WITH_') ||
-    (requireBridgeSecret && bridgeSecret.startsWith('REPLACE_WITH_'))
-  ) {
-    throw new Error('Credentials still contain REPLACE_WITH_* placeholder values. Edit credentials.json first.');
+
+  const placeholderFields: string[] = [];
+  if (isPlaceholderValue(appId)) placeholderFields.push('appId');
+  if (isPlaceholderValue(appSecret)) placeholderFields.push('appSecret');
+  if (requireBridgeSecret && isPlaceholderValue(bridgeSecret)) placeholderFields.push('bridgeSecret');
+  if (placeholderFields.length > 0) {
+    throw new Error(
+      `凭据中以下字段仍为占位符：${placeholderFields.join('、')}。请先运行 "t3-qqbot login" 扫码绑定，或编辑 credentials.json 填入真实凭据。`,
+    );
   }
   return { appId, appSecret, bridgeSecret };
 }

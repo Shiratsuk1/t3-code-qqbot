@@ -78,14 +78,14 @@ node dist/cli.mjs init
 
 | 指令（含别名） | 示例 | 说明 |
 |---|---|---|
-| `/help` (`/?`, `/menu`) | `/help` | 查看全部快捷指令清单 |
-| `/model` (`/m`) | `/model` · `/model 4h xhigh` · `/model 3.8f` · `/model codex/sol` | 查看当前 Provider 可用模型编号，或自适应简写/编号/跨 Provider 切换模型 |
-| `/think` (`/t`) | `/think low` (`/t l`) · `/think xh` | 切换思考/推理强度（自动适配 Antigravity / Codex / Claude 档位键） |
-| `/provider` (`/p`) | `/provider` · `/provider 2` | 查看或切换当前会话的 T3 Provider 账号实例 |
-| `/new` (`/reset`) | `/new 新话题` | 在当前项目开新 T3 会话（自动继承模型与思考强度），旧会话完整保留 |
+| `/help` (`/?`, `/menu`, `/cmd`, `/commands`) | `/help` | 查看全部快捷指令清单 |
+| `/model` (`/models`, `/m`) | `/model` · `/model all` · `/model 4h xhigh` · `/model 3.8f` · `/model codex/sol` | 查看当前或全部 Provider 可用模型编号，或自适应简写/编号/跨 Provider 切换模型 |
+| `/think` (`/effort`, `/t`) | `/think low` (`/t l`) · `/think xh` · `/think ultrathink` | 切换思考/推理强度（自动适配 Antigravity / Codex / Claude 档位键，含 `ultra` / `ultrathink`） |
+| `/provider` (`/providers`, `/provide`, `/p`) | `/provider` · `/provider 2` | 查看或切换当前会话的 T3 Provider 账号实例 |
+| `/new` (`/reset`, `/clear`) | `/new 新话题` | 在当前项目开新 T3 会话（自动继承模型与思考强度），旧会话完整保留 |
 | `/threads` (`/list`) | `/threads` | 列出当前项目最近 10 条 T3 会话（带编号） |
 | `/use` (`/switch`) | `/use 2` · `/use main` | 切换到指定历史会话或一键切回配置默认主会话 |
-| `/rewind` (`/undo`, `/撤回`) | `/rewind` · `/撤回 2` · `/rewind 1 --files` | 调用 T3 原生 `checkpoint.rollback` 在当前会话原地撤回最近 1-10 轮（默认仅撤回对话不改文件，加 `--files` 同时还原工作树文件） |
+| `/rewind` (`/undo`, `/撤回`, `/回溯`) | `/rewind` · `/撤回 2` · `/rewind 1 --files` | 调用 T3 原生 `checkpoint.rollback` 在当前会话原地撤回最近 1-10 轮（默认仅撤回对话不改文件，加 `--files` / `-f` / `files` / `文件` 同时还原工作树文件） |
 | `/compact` | `/compact 保留关键结论` | 透传给当前 T3 会话执行原生上下文压缩 |
 | `/status` (`/info`) | `/status` | 查看当前会话 ID、Provider、模型、运行状态与后台任务数 |
 | `/tasks` & `/cancel` (`/stop`) | `/tasks` · `/stop` · `/cancel all` | 查看后台任务，或立即中断当前轮次/取消委派子任务 |
@@ -95,16 +95,18 @@ node dist/cli.mjs init
 
 | 命令 | 说明 |
 |---|---|
-| `t3-qqbot init [--dir <dir>] [--force] [--yes]` | 交互式安装向导（扫码/手动填凭据、可选项、绑定与一键开机自启动；`--yes` 静默生成默认配置） |
+| `t3-qqbot init [--dir <dir>] [--config <path>] [--force] [--yes]` | 交互式安装向导（扫码/手动填凭据、可选项、绑定与一键开机自启动；`--yes` 静默生成默认配置） |
 | `t3-qqbot login [--config <path>]` | 终端扫码一键绑定 QQ 机器人（自动保存 `AppID`/`AppSecret` 并输出 `c2c:<user_openid>`） |
-| `t3-qqbot config [show\|set <key> <val>] [--config <path>]` | 打开交互式配置菜单（凭据/T3/桥接/绑定/白名单/静音与收纳/守护服务/体检），或非交互读写单项配置 |
-| `t3-qqbot start [--config <path>] [--supervise] [--log-file <path>]` | 单机模式：自动依次启动 `bridge` 与 `gateway`（`--supervise` 崩溃自动指数退避重启，`--log-file` 带时间戳落盘日志） |
+| `t3-qqbot config [show\|set <key> <val>] [--config <path>]` | 打开交互式配置菜单（别名 `t3-qqbot menu`，覆盖凭据/T3/桥接与附件/绑定与媒体 MCP/白名单/静音与收纳/守护服务/体检），或非交互读写单项配置 |
+| `t3-qqbot start [--config <path>] [--supervise] [--log-file <path>]` | 单机模式：自动依次启动 `bridge` 与 `gateway`（`--supervise` 崩溃自动指数退避重启，`--log-file` 带时间戳落盘并超 10 MiB 自动轮转保留 `.1`/`.2`） |
 | `t3-qqbot service <install\|status\|start\|stop\|restart\|uninstall> [--config <path>] [--name <name>]` | 一键注册与管理本机后台自守护（Windows 无黑框计划任务 / Linux `systemd --user`） |
 | `t3-qqbot bridge [--config <path>]` | 仅启动 T3 桥接服务（默认监听 `127.0.0.1:18773`） |
 | `t3-qqbot gateway [--config <path>]` | 仅启动 QQ 官方 WebSocket 网关（支持双机分离最小配置） |
 | `t3-qqbot bind --scope <scope> [--workspace <dir>] [--thread <id>] [--install-media-mcp] [--config <path>]` | 校验并写入 QQ 与 T3 工作区/会话绑定 |
-| `t3-qqbot doctor [--config <path>]` | 6 步全链路体检（Node 版本、配置、本地凭据、T3 CLI、T3 服务、原生附件上传回环） |
+| `t3-qqbot doctor [--config <path>]` | 6 步全链路体检（Node 版本、配置、本地凭据、T3 CLI、T3 服务与工作区注册校验、原生附件上传回环） |
 | `t3-qqbot recover <runId> [--config <path>]` | 对指定 T3 `runId` 补发未完成的 QQ 回复（支持桥接在线时执行，不占用监听端口） |
+
+> 任意子命令均支持 `--help` 查看该子命令专属参数与示例（例如 `t3-qqbot bind --help`）。
 
 ## 从源码构建（开发者）
 

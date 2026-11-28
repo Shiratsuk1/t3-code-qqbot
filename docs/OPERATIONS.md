@@ -18,11 +18,12 @@ t3-qqbot service uninstall   # 卸载开机自启并清理启动脚本
 
 ### 日志位置
 - **Windows**：
-  - `state\service.log`：监督进程与 `bridge` / `gateway` 合并带时间戳输出；
+  - `state\service.log`：监督进程与 `bridge` / `gateway` 合并带时间戳输出（超过 `10 MiB` 自动轮转保留 `.1` 与 `.2`，防止无限膨胀）；
   - `state\bridge.log`：桥接结构化日志与计时打点（`QQ_T3_TIMING`）；
   - `state\gateway.log`：QQ 官方 WebSocket 连接、鉴权与心跳日志。
 - **Linux（`systemd --user`）**：
-  - `journalctl --user -u t3-code-qqbot.service -f`
+  - 服务单元已启用 `start --supervise`，兼顾 `/update` 退出码 `75` 即时热重启与 `Restart=always` 兜底；
+  - 实时日志：`journalctl --user -u t3-code-qqbot.service -f`
   - 需退出 SSH 后持续保活时执行一次：`sudo loginctl enable-linger "$USER"`
 
 ---

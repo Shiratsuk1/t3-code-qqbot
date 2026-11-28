@@ -122,14 +122,14 @@ t3-qqbot init
 
 - 也可以随时单独运行 `t3-qqbot login` 扫码重新绑定 QQ 机器人。
 - 自动化脚本或无需交互时，加 `--yes`（或 `-y`）直接生成默认配置：`t3-qqbot init --yes`。
-- 以后随时想改任何一项配置，运行 `t3-qqbot config` 即可再次打开完整交互式配置菜单：
+- 以后随时想改任何一项配置，运行 `t3-qqbot config`（别名 `t3-qqbot menu`）即可再次打开完整交互式配置菜单：
 - `[1]` QQ Bot 凭据（`AppID` / `AppSecret` / 重新生成随机 `bridgeSecret`）
 - `[2]` T3 Code 连接（`t3.origin` / `t3.executable` / `t3.home`）
-- `[3]` 桥接与网关参数（端口 / 单条字数上限 / 斜杠指令 / 私聊流式 / 群聊 `@` / 指令前缀）
-- `[4]` QQ 会话绑定管理（自动读取 T3 已注册项目列表按编号选择）
+- `[3]` 桥接、网关与附件参数（监听地址 / 端口 / `bridgeUrl` 联动 / 单条字数上限 / 斜杠指令 / 私聊流式 / 群聊 `@` / 指令前缀 / 附件大小与数量上限）
+- `[4]` QQ 会话绑定管理与媒体 MCP（自动读取 T3 已注册项目列表、校验目录存在性、提供 `qqbot_send_media` MCP 配置入口）
 - `[5]` 附件域名白名单（可选收紧项；默认放行全部公网 HTTPS 并启用反 SSRF 拦截）
 - `[6]` 一键安装与管理后台自守护服务
-- `[7]` 可选主会话侧边栏收纳（`autoSettleThread`）与补丁版静音线程 ID 导出
+- `[7]` 高级可选：主会话侧边栏收纳（`autoSettleThread`）与补丁版静音线程 ID 导出
 - `[8]` 运行 6 步全链路体检（`doctor`）
 - `[9]` 查看完整配置摘要（敏感凭据自动脱敏）
 
@@ -243,9 +243,9 @@ QQ 开放平台后台不会直接显示你个人账号对应的 `user_openid`。
   args = ["/path/to/t3-code-qqbot/dist/publish.mjs", "/path/to/config.json"]
   ```
 
-配置完成后重启对应 T3 会话或 Provider；之后你在 QQ 里让 AI「画张图发给我」或「把生成的报告发到 QQ」，AI 调用 `qqbot_send_media({ path: "output.png" })` 即可直接把工作区内的文件发回当前 QQ 对话。
+配置完成后，请**重启或新开 T3 会话**（以刷新 `qqbot_send_media` MCP 缓存）；之后你在 QQ 里让 AI「画张图发给我」或「把生成的报告发到 QQ」，AI 调用 `qqbot_send_media({ path: "output.png" })` 即可直接把工作区内的文件发回当前 QQ 对话。
 
-> **安全边界**：`qqbot_send_media` 严格限制只能发送当前绑定工作区目录内的文件（按 QQ 官方分片上传上限校验：图片 30 MiB、语音 20 MiB、`.mp4` 视频与普通文件 100 MiB，可在 `config.json` 的 `attachments.maxOutboundBytes` 覆盖），拒绝 `../` 越界及 Windows UNC 路径；且该 MCP 进程仅需 `appId`/`appSecret`，不需要 `bridgeSecret`。
+> **安全边界**：`qqbot_send_media` 严格限制只能发送当前绑定工作区目录内的文件（按 QQ 官方分片上传上限校验：图片 30 MiB、语音 20 MiB、`.mp4` 视频与普通文件 100 MiB；可在 `config.json` 的 `attachments.maxOutboundBytes` 中进一步收紧上限，最大不超过 `100 MiB`），拒绝 `../` 越界及 Windows UNC 路径；且该 MCP 进程仅需 `appId`/`appSecret`，不需要 `bridgeSecret`。
 
 ---
 
@@ -257,19 +257,19 @@ QQ 开放平台后台不会直接显示你个人账号对应的 `user_openid`。
 t3-qqbot doctor
 ```
 
-> 说明：`doctor` 的 `[3/6]` 仅校验本地凭据非空且非占位符，不向腾讯服务器发包；`AppID`/`AppSecret` 与公网 IP 白名单的有效性会在执行 `start` 连接 QQ 网关时校验。
+> 说明：`doctor` 的 `[3/6]` 仅校验本地凭据非空且非占位符，不向腾讯服务器发包；`AppID`/`AppSecret` 与公网 IP 白名单的有效性会在执行 `start` 连接 QQ 网关时校验。`[5/6]` 会同时校验无 `threadId` 绑定的本地工作区目录是否存在且已在 T3 Code 中注册。
 
 预期全部通过：
 ```text
-[1/6] Node.js: v24.x.x (...) OK
-[2/6] Config loaded: .../config.json (1 binding(s))
-[3/6] Credentials loaded: OK (local check only; QQ OpenAPI & IP whitelist verified on gateway connect)
-[4/6] T3 CLI resolved: ...
-[5/6] T3 Code server reachable: http://127.0.0.1:3773
-      Binding c2c:... -> ... OK
-[6/6] T3 native attachment upload & discard round-trip: OK
+[1/6] Node.js 版本：v24.x.x (...) 正常
+[2/6] 配置文件加载成功：.../config.json（共 1 条绑定）
+[3/6] 本地凭据校验通过（仅校验本地非空与非占位符；AppID/AppSecret 与公网 IP 白名单在启动网关时验证）
+[4/6] T3 CLI 解析成功：...
+[5/6] T3 Code 本地服务可达：http://127.0.0.1:3773
+      绑定 c2c:... -> 工作区 ...（已注册于 T3 Code，首次聊天自动新建会话）正常
+[6/6] T3 原生附件上传与回收回环测试：正常
 
-All checks passed.
+全部 6 项体检均已通过。
 ```
 
 ### 8.2 启动并实机验收
@@ -302,8 +302,8 @@ t3-qqbot service uninstall
 ```
 
 底层行为：
-- **Windows**：在当前用户下免管理员权限注册 Windows 计划任务（`T3 Code QQBot`），通过 GUI 子系统宿主 `wscript.exe` 与 `state\run-service.vbs`（`SW_HIDE`）直接无窗拉起 `node.exe` 运行 `start --supervise --log-file`，在 Windows 10 及 Windows 11（默认 Windows Terminal）下均彻底零黑框弹窗、零任务栏残留；崩溃自动指数退避拉起，全部日志原生落盘至 `state\service.log`、`state\bridge.log` 与 `state\gateway.log`。执行 `t3-qqbot service stop` / `uninstall` 时会自动一并清理宿主与子进程，不留端口占用残留。
-- **Linux**：自动生成并启用 `~/.config/systemd/user/t3-code-qqbot.service`（含 `Restart=always`、`RestartSec=5`、`KillMode=control-group`）。如需在退出 SSH 后持续运行，按安装完成时的提示执行一次 `sudo loginctl enable-linger "$USER"` 即可；日志通过 `journalctl --user -u t3-code-qqbot.service -f` 查看。
+- **Windows**：在当前用户下免管理员权限注册 Windows 计划任务（`T3 Code QQBot`），通过 GUI 子系统宿主 `wscript.exe` 与 `state\run-service.vbs`（`SW_HIDE`）直接无窗拉起 `node.exe` 运行 `start --supervise --log-file`，在 Windows 10 及 Windows 11（默认 Windows Terminal）下均彻底零黑框弹窗、零任务栏残留；崩溃自动指数退避拉起，`state\service.log` 超过 `10 MiB` 自动轮转保留 `.1`/`.2`。执行 `t3-qqbot service stop` / `uninstall` 时会自动一并清理宿主与子进程，不留端口占用残留。
+- **Linux**：自动生成并启用 `~/.config/systemd/user/t3-code-qqbot.service`（内置 `--supervise`、`Restart=always`、`RestartSec=5`、`KillMode=control-group`）。如需在退出 SSH 后持续运行，按安装完成时的提示执行一次 `sudo loginctl enable-linger "$USER"` 即可；日志通过 `journalctl --user -u t3-code-qqbot.service -f` 查看。
 
 *(仓库 `scripts/` 目录下仍保留手工脚本模板 `install-windows-task.ps1` 与 `t3-code-qqbot.service` 供定制参考。)*
 
@@ -336,10 +336,35 @@ t3-qqbot service uninstall
        }
      }
      ```
-   - 仅启动网关：
+   - 前台验证仅启动网关：
      ```bash
      t3-qqbot gateway --config ./gateway.json
      ```
+   - **主机 A 后台常驻守护方案**：由于 `t3-qqbot service install` 面向单机完整模式（需要 `t3.origin` 并同时拉起 `bridge` + `gateway`），主机 A 仅跑 `gateway` 时请直接创建独立的用户级 systemd 服务 `~/.config/systemd/user/t3-code-qqbot-gateway.service`：
+     ```ini
+     [Unit]
+     Description=T3 Code QQBot Official WebSocket Gateway (Split-Host)
+     After=default.target
+
+     [Service]
+     Type=simple
+     WorkingDirectory="/opt/t3-qqbot-gateway"
+     Environment=NODE_NO_WARNINGS=1
+     ExecStart="/usr/bin/node" "/usr/local/lib/node_modules/t3-code-qqbot/dist/cli.mjs" gateway --config "/opt/t3-qqbot-gateway/gateway.json"
+     Restart=always
+     RestartSec=5
+     KillMode=control-group
+
+     [Install]
+     WantedBy=default.target
+     ```
+     启用并保活：
+     ```bash
+     systemctl --user daemon-reload
+     systemctl --user enable --now t3-code-qqbot-gateway.service
+     sudo loginctl enable-linger "$USER"
+     ```
+     *(SSH 隧道同样建议搭配 `autossh` 或独立 `systemd --user` 单元保活。)*
 
 这样既无需把 T3 桥接暴露到公网，又能通过 SSH 加密隧道稳定跨机转发。
 
@@ -362,12 +387,12 @@ t3-qqbot service uninstall
 | `gateway.stripPrefix` | `""` | 可选指令前缀过滤（如设 `"/ai"` 则自动剥离消息开头的 `/ai`） |
 | `attachmentHosts` | `[]` | 可选自定义附件下载域名白名单（留空表示允许全部公网 HTTPS 域名并启用内置 DNS 反 SSRF 保护；支持精确域名或安全子域通配符如 `*.nt.qq.com`） |
 | `attachments.maxInboundBytes` | `209715200` (200 MiB) | 单个入站 QQ 附件最大下载字节数（范围 1 MiB ~ 2 GiB） |
-| `attachments.maxOutboundBytes` | 按类型上限 | 可选覆盖出站 `qqbot_send_media` 单件大小上限（默认按 QQ 官方限制：图 30 MiB / 语音 20 MiB / 视频与文件 100 MiB） |
+| `attachments.maxOutboundBytes` | 按类型上限 | 可选收紧出站 `qqbot_send_media` 单件大小上限（范围 1 MiB ~ 100 MiB，与 QQ 官方分类型上限取较小值：图 30 MiB / 语音 20 MiB / 视频与文件 100 MiB） |
 | `attachments.maxPerMessage` | `10` | 单条入站消息允许的最大附件数量（范围 `1` ~ `100`） |
 | `attachments.downloadIdleTimeoutMs` | `30000` | 入站附件单段流式读取空闲超时（毫秒，范围 `5000` ~ `300000`） |
-| `attachments.downloadTotalTimeoutMs` | `300000` | 入站附件总下载超时（毫秒，范围 `10000` ~ `1800000`） |
+| `attachments.downloadTotalTimeoutMs` | `300000` | 入站附件总下载超时（毫秒，范围 `10000` ~ `1800000`，且不得小于 `downloadIdleTimeoutMs`） |
 | `attachments.uploadTimeoutMs` | `120000` | 附件流式上传至本地 T3 Code 超时（毫秒，范围 `5000` ~ `600000`） |
-| `bindings[].modelSelection` | 省略 | 自动新建线程时指定的默认模型，如 `{ "provider": "...", "model": "..." }` |
+| `bindings[].modelSelection` | 省略 | 自动新建线程时指定的默认模型，如 `{ "provider": "<providerInstanceId>", "model": "<modelId>" }`；注意 `provider` 须填写 T3 的 `providerInstanceId`（可通过 `/provider` 或 `orchestrator_capabilities` 查看） |
 
 ### 支持的环境变量
 

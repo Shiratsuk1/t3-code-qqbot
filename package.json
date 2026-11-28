@@ -33,12 +33,17 @@
   "files": [
     "dist/*.mjs",
     "docs/SETUP.md",
+    "docs/ARCHITECTURE.md",
+    "docs/OPERATIONS.md",
     "scripts/start-windows.ps1",
     "scripts/install-windows-task.ps1",
     "scripts/t3-code-qqbot.service",
     "config.example.json",
     "credentials.example.json",
     "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
     "LICENSE"
   ],
   "scripts": {
@@ -49,6 +54,8 @@
     "prepublishOnly": "npm run typecheck && npm test && npm run build",
     "test": "node --test test/*.test.ts",
     "verify:live": "node scripts/verify-live.mjs",
+    "init": "node dist/cli.mjs init",
+    "bind": "node dist/cli.mjs bind",
     "start": "node dist/cli.mjs start",
     "login": "node dist/cli.mjs login",
     "config": "node dist/cli.mjs config",

@@ -53,7 +53,7 @@ flowchart TB
 | 原地撤回（`/rewind`） | `checkpoint.rollback` | 默认仅撤回对话不改文件，加 `--files` 还原工作树；兼容第 0 轮回退时 run 被裁剪导致 `lastRunOrdinal` 归 `null` 的完成判定 |
 | 切换模型 / 思考强度 | `thread.model-selection.set`（`setThreadModelSelection`） | 结合 `orchestrator_capabilities`（含 `search` 兜底）解析简写、编号与跨 Provider 切换 |
 | 创建新会话（`/new`） | `thread.create`（`createNativeThread`） | 默认 `runtimeMode: 'full-access'`、`interactionMode: 'default'`，自动继承模型配置 |
-| 中断任务（`/stop` / `/cancel`） | `thread.stop`（`stopNativeThread`） | 立即终止当前运行轮次，支持级联取消委派子任务 |
+| 中断任务（`/stop` / `/cancel`） | `thread.stop`（`stopNativeThread`）与 `task_cancel` | 中断当前主会话轮次走原生 WS `thread.stop`；按指定 `taskId` 取消委派子任务走 MCP `task_cancel` |
 | 侧边栏自动收纳 | `thread.settle`（`settleNativeThread`） | `bridge.autoSettleThread: true` 时在每轮完成后自动收起侧边栏活跃态 |
 
 ---
@@ -94,7 +94,7 @@ sequenceDiagram
 2. **`npm-global` 全局安装**：查询 `https://registry.npmjs.org/t3-code-qqbot/latest`，以 `os.tmpdir()` 为工作目录通过 `process.execPath` 直接调用 `npm-cli.js install -g t3-code-qqbot@<latest>`（规避 Windows 下目录占用 `EBUSY` 及 `cmd.exe` 引号转义问题）。
 3. **`standalone` 离线解压目录**：下载官方 npm `.tgz` 至临时目录解压校验后，仅覆盖 `dist/`、`docs/`、`scripts/`、`package.json` 等运行时文件，**绝对不动 `config.json`、`credentials.json` 与 `state/`**；若依赖清单变化自动补跑 `npm install --omit=dev`。
 
-更新完成后，`bridge.mjs` 优雅关闭 HTTP 与 WS 连接并以 **`SELF_UPDATE_EXIT_CODE = 75`** 退出；外层 `cli.mjs --supervise` 捕获退出码 `75` 后跳过指数退避，**0 秒等待立即拉起新版子进程**。
+更新完成后，`bridge.mjs` 优雅关闭 HTTP 与 WS 连接并以 **`SELF_UPDATE_EXIT_CODE = 75`** 退出；无论是带 `--supervise` 的后台守护（Windows 计划任务 / Linux `systemd --user`）还是前台 `t3-qqbot start`，捕获退出码 `75` 后均跳过指数退避，**立即平滑重启新版桥接与网关**；独立运行的 `t3-qqbot bridge` 收到 `75` 时会打印明确的简体中文重启提示并以退出码 `75` 优雅收敛。
 
 ---
 
@@ -106,7 +106,7 @@ sequenceDiagram
 ### 5.2 零窗口实现架构
 - 计划任务直接注册 GUI 子系统程序 **`C:\Windows\System32\wscript.exe`**，参数为 `//B //Nologo "<stateDir>\run-service.vbs"`。
 - `run-service.vbs` 以 **UTF-16 LE BOM** 写入（100% 兼容含中文/空格路径），内部设置 `NODE_NO_WARNINGS=1` 后调用 `WScript.Shell.Run(cmd, 0, True)` 在 `CreateProcess` 阶段注入 `SW_HIDE` 并同步等待退出码。
-- `cli.mjs start --supervise --log-file "<stateDir>\service.log"` 原生以 `['ignore', 'pipe', 'pipe']` + `windowsHide: true` 接管子进程输出并带本地时间戳写入日志文件，彻底移除 PowerShell 日志管道层。
+- `cli.mjs start --supervise --log-file "<stateDir>\service.log"` 原生以 `['ignore', 'pipe', 'pipe']` + `windowsHide: true` 接管子进程输出并带本地时间戳写入日志文件（超过 `10 MiB` 自动轮转保留 `.1`/`.2`），彻底移除 PowerShell 日志管道层。
 
 ### 5.3 旧版 `run-service.ps1` 自动活体热迁移
 从 `v1.2.4` 起，`bridge.mjs` 启动就绪与 `service start / restart` 会自动调用 `migrateLegacyWindowsServiceTask`：
