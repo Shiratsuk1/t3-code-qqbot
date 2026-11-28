@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { WebSocketServer } from 'ws';
@@ -650,6 +651,295 @@ test('readReply reconnects on abrupt WebSocket disconnect, resumes from cursor, 
     assert.equal(reply.body, '上半段 + 下半段');
   } finally {
     wss.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test('readReply keeps cursor monotonic and ignores out-of-order stale turn-item updates', async () => {
+  const server = createServer();
+  const wss = new WebSocketServer({ server });
+  const observedAfterSequences: (number | undefined)[] = [];
+  let connCount = 0;
+
+  wss.on('connection', socket => {
+    connCount++;
+    const connNum = connCount;
+    socket.on('message', raw => {
+      const msg = JSON.parse(raw.toString());
+      if (msg._tag === 'Request' && msg.tag === 'orchestration.subscribeThread') {
+        observedAfterSequences.push(msg.payload.afterSequence);
+        if (connNum === 1) {
+          socket.send(
+            JSON.stringify({
+              _tag: 'Chunk',
+              requestId: msg.id,
+              values: [
+                {
+                  kind: 'event',
+                  sequence: 30,
+                  event: {
+                    type: 'turn-item.updated',
+                    payload: {
+                      id: 'item-ooo',
+                      runId: 'run-ooo',
+                      ordinal: 1,
+                      type: 'assistant_message',
+                      status: 'completed',
+                      text: '最终完整回复',
+                      updatedAt: '2026-11-28T10:00:05.000Z',
+                    },
+                  },
+                },
+                // Out-of-order event with lower sequence AND older updatedAt / non-terminal status
+                {
+                  kind: 'event',
+                  sequence: 25,
+                  event: {
+                    type: 'turn-item.updated',
+                    payload: {
+                      id: 'item-ooo',
+                      runId: 'run-ooo',
+                      ordinal: 1,
+                      type: 'assistant_message',
+                      status: 'running',
+                      text: '过时的半截文本',
+                      updatedAt: '2026-11-28T10:00:01.000Z',
+                    },
+                  },
+                },
+                // Non-terminal stale event even with newer timestamp must not overwrite completed item
+                {
+                  kind: 'event',
+                  sequence: 28,
+                  event: {
+                    type: 'turn-item.updated',
+                    payload: {
+                      id: 'item-ooo',
+                      runId: 'run-ooo',
+                      ordinal: 1,
+                      type: 'assistant_message',
+                      status: 'running',
+                      text: '滞后非终态',
+                      updatedAt: '2026-11-28T10:00:06.000Z',
+                    },
+                  },
+                },
+              ],
+            }),
+          );
+          setTimeout(() => socket.terminate(), 15);
+        } else {
+          socket.send(
+            JSON.stringify({
+              _tag: 'Chunk',
+              requestId: msg.id,
+              values: [
+                {
+                  kind: 'event',
+                  sequence: 31,
+                  event: {
+                    type: 'run.updated',
+                    payload: {
+                      id: 'run-ooo',
+                      status: 'completed',
+                      completedAt: '2026-11-28T10:00:07.000Z',
+                    },
+                  },
+                },
+              ],
+            }),
+          );
+        }
+      }
+    });
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const origin = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const updates: string[] = [];
+    const reply = await readReply(origin, 'tok-ooo', 'thread-ooo', 'run-ooo', {
+      afterSequence: 20,
+      onUpdate: item => updates.push(item.text),
+    });
+    // Cursor stayed at max (30), NOT rolled back to 25 or 28
+    assert.deepEqual(observedAfterSequences, [20, 30]);
+    assert.deepEqual(updates, []);
+    assert.equal(reply.body, '最终完整回复');
+    assert.equal(reply.status, 'completed');
+  } finally {
+    wss.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test('readReply falls back to getThreadProjection when run.updated(completed) arrives before assistant body', async () => {
+  const server = createServer();
+  const wss = new WebSocketServer({ server });
+  let projectionCalls = 0;
+
+  wss.on('connection', socket => {
+    socket.on('message', raw => {
+      const msg = JSON.parse(raw.toString());
+      if (msg._tag === 'Request' && msg.tag === 'orchestration.subscribeThread') {
+        socket.send(
+          JSON.stringify({
+            _tag: 'Chunk',
+            requestId: msg.id,
+            values: [
+              {
+                kind: 'event',
+                sequence: 40,
+                event: {
+                  type: 'run.updated',
+                  payload: {
+                    id: 'run-early',
+                    status: 'completed',
+                    completedAt: '2026-11-28T10:05:00.000Z',
+                  },
+                },
+              },
+            ],
+          }),
+        );
+      } else if (msg._tag === 'Request' && msg.tag === 'orchestration.getThreadProjection') {
+        projectionCalls++;
+        socket.send(
+          JSON.stringify({
+            _tag: 'Exit',
+            requestId: msg.id,
+            exit: {
+              _tag: 'Success',
+              value: {
+                runs: [{ id: 'run-early', status: 'completed', completedAt: '2026-11-28T10:05:00.000Z' }],
+                turnItems: [
+                  {
+                    id: 'item-fallback-1',
+                    runId: 'run-early',
+                    ordinal: 1,
+                    type: 'assistant_message',
+                    status: 'completed',
+                    text: '通过 getThreadProjection 兜底恢复的正文',
+                    updatedAt: '2026-11-28T10:05:00.000Z',
+                  },
+                ],
+              },
+            },
+          }),
+        );
+      }
+    });
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const origin = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const delivered: string[] = [];
+    const reply = await readReply(origin, 'tok-early', 'thread-early', 'run-early', {
+      onMessage: async item => {
+        delivered.push(item.text);
+      },
+    });
+    assert.equal(projectionCalls, 1);
+    assert.equal(reply.body, '通过 getThreadProjection 兜底恢复的正文');
+    assert.deepEqual(delivered, ['通过 getThreadProjection 兜底恢复的正文']);
+  } finally {
+    wss.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test('readReply detects half-open WebSocket via missed ping/pong and reconnects cleanly', async () => {
+  const server = createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let upgradeCount = 0;
+  let halfOpenSocket: { destroy(): void } | undefined;
+
+  server.on('upgrade', (req, socket, head) => {
+    upgradeCount++;
+    if (upgradeCount === 1) {
+      halfOpenSocket = socket;
+      // Simulate a half-open connection: complete WS handshake manually and ignore all ping frames (never send pong)
+      const key = req.headers['sec-websocket-key'];
+      const accept = createHash('sha1')
+        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest('base64');
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\n' +
+          'Upgrade: websocket\r\n' +
+          'Connection: Upgrade\r\n' +
+          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      socket.on('data', () => {});
+      socket.on('error', () => {});
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, ws => {
+      ws.on('message', raw => {
+        const msg = JSON.parse(raw.toString());
+        if (msg._tag === 'Request' && msg.tag === 'orchestration.subscribeThread') {
+          const now = new Date().toISOString();
+          ws.send(
+            JSON.stringify({
+              _tag: 'Chunk',
+              requestId: msg.id,
+              values: [
+                {
+                  kind: 'event',
+                  sequence: 50,
+                  event: {
+                    type: 'turn-item.updated',
+                    payload: {
+                      id: 'item-ping-ok',
+                      runId: 'run-ping',
+                      ordinal: 1,
+                      type: 'assistant_message',
+                      status: 'completed',
+                      text: '重连后恢复成功',
+                      updatedAt: now,
+                    },
+                  },
+                },
+                {
+                  kind: 'event',
+                  sequence: 51,
+                  event: {
+                    type: 'run.updated',
+                    payload: { id: 'run-ping', status: 'completed', completedAt: now },
+                  },
+                },
+              ],
+            }),
+          );
+        }
+      });
+    });
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const origin = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const reply = await readReply(origin, 'tok-ping', 'thread-ping', 'run-ping', {
+      pingIntervalMs: 30,
+      maxMissedPongs: 2,
+      lifetimeMs: 5_000,
+    });
+    assert.equal(upgradeCount, 2);
+    assert.equal(reply.body, '重连后恢复成功');
+    assert.equal(reply.status, 'completed');
+  } finally {
+    halfOpenSocket?.destroy();
+    wss.close();
+    server.closeAllConnections?.();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });

@@ -458,6 +458,13 @@ function isInsideBase(base: string, candidate: string): boolean {
   return Boolean(rel) && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
 }
 
+const QQ_UPLOAD_TYPE_LABEL: Record<1 | 2 | 3 | 4, string> = {
+  1: '图片',
+  2: '视频',
+  3: '语音',
+  4: '文件',
+};
+
 export async function safeArtifact(
   root: string,
   file: string,
@@ -469,7 +476,7 @@ export async function safeArtifact(
   sizeBytes: number;
 }> {
   if (!file || typeof file !== 'string' || file.includes('\0')) {
-    throw new AttachmentError('OUTBOUND_INVALID_PATH', 'Invalid artifact path');
+    throw new AttachmentError('OUTBOUND_INVALID_PATH', '无效的文件路径（路径为空或包含非法空字符）');
   }
   // Block Windows UNC / device namespace paths before any filesystem call (prevents SMB/NTLM leaks)
   if (/^(\\\\|\/\/)/.test(file)) {
@@ -481,17 +488,51 @@ export async function safeArtifact(
     throw new AttachmentError('OUTBOUND_OUTSIDE_WORKSPACE', 'Artifact is outside this workspace directory');
   }
 
-  const localPath = await realpath(lexicalCandidate);
+  const fallbackName = sanitizeDisplayFileName(file, basename(lexicalCandidate) || 'file');
+  let localPath: string;
+  try {
+    localPath = await realpath(lexicalCandidate);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      throw new AttachmentError(
+        'OUTBOUND_INVALID_FILE',
+        `找不到待发送文件 "${fallbackName}"，请确认路径在当前绑定工作区内且文件已生成`,
+        { fileName: fallbackName },
+      );
+    }
+    throw error;
+  }
   if (!isInsideBase(base, localPath)) {
     throw new AttachmentError('OUTBOUND_OUTSIDE_WORKSPACE', 'Artifact is outside this workspace directory');
   }
-  const info = await stat(localPath);
+  let info: Awaited<ReturnType<typeof stat>>;
+  try {
+    info = await stat(localPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      const name = basename(localPath);
+      throw new AttachmentError(
+        'OUTBOUND_INVALID_FILE',
+        `找不到待发送文件 "${name}"，请确认路径在当前绑定工作区内且文件已生成`,
+        { fileName: name },
+      );
+    }
+    throw error;
+  }
   const fileName = basename(localPath);
-  if (!info.isFile() || info.size <= 0) {
-    throw new AttachmentError('OUTBOUND_INVALID_FILE', 'Invalid artifact size or type', {
-      fileName,
-      sizeBytes: info.size,
-    });
+  if (!info.isFile()) {
+    throw new AttachmentError(
+      'OUTBOUND_INVALID_FILE',
+      `无法发送 "${fileName}"：目标是目录或非普通文件，请指定具体文件路径`,
+      { fileName, sizeBytes: info.size },
+    );
+  }
+  if (info.size <= 0) {
+    throw new AttachmentError(
+      'OUTBOUND_INVALID_FILE',
+      `无法发送空文件 "${fileName}"（0 B，Invalid artifact size），请确认文件已写入有效内容`,
+      { fileName, sizeBytes: info.size },
+    );
   }
   const extension = extname(localPath).toLowerCase();
   const fileType: 1 | 2 | 3 | 4 = OUTBOUND_IMAGE_EXTENSIONS.has(extension)
@@ -501,11 +542,14 @@ export async function safeArtifact(
       : extension === '.silk'
         ? 3
         : 4;
-  const effectiveMaxBytes = options.maxBytes ?? QQ_MAX_UPLOAD_BYTES_BY_TYPE[fileType];
+  const qqCeiling = QQ_MAX_UPLOAD_BYTES_BY_TYPE[fileType];
+  const effectiveMaxBytes =
+    options.maxBytes !== undefined ? Math.min(options.maxBytes, qqCeiling) : qqCeiling;
   if (info.size > effectiveMaxBytes) {
+    const typeLabel = QQ_UPLOAD_TYPE_LABEL[fileType];
     throw new AttachmentError(
       'OUTBOUND_SIZE_EXCEEDED',
-      `Invalid artifact size: "${fileName}" (${formatByteSize(info.size)}) exceeds ${formatByteSize(effectiveMaxBytes)} limit`,
+      `文件 "${fileName}"（${formatByteSize(info.size)}）超过${typeLabel}发送上限 ${formatByteSize(effectiveMaxBytes)}（QQ ${typeLabel}上限 ${formatByteSize(qqCeiling)}；图片 ≤ 30 MiB、语音 ≤ 20 MiB、.mp4 视频与普通文件 ≤ 100 MiB）`,
       { fileName, sizeBytes: info.size, maxBytes: effectiveMaxBytes },
     );
   }
@@ -839,6 +883,25 @@ export async function saveAttachment(
     let size = 0;
     const reader = response.body.getReader();
 
+    let onOverallAbortInLoop: (() => void) | undefined;
+    const overallAbortPromise = new Promise<never>((_, rejectAbort) => {
+      const failWithAbort = () => {
+        const reason = overallController.signal.reason;
+        // Reject BEFORE reader.cancel(): cancelling a ReadableStream reader synchronously resolves
+        // pending reader.read() with { done: true }, which would otherwise win Promise.race!
+        rejectAbort(reason instanceof Error ? reason : new Error('Download aborted'));
+        void reader.cancel().catch(() => {});
+      };
+      if (overallController.signal.aborted) {
+        failWithAbort();
+        return;
+      }
+      onOverallAbortInLoop = failWithAbort;
+      overallController.signal.addEventListener('abort', failWithAbort, { once: true });
+    });
+    // Prevent unhandled rejection when download completes or fails via another path first
+    overallAbortPromise.catch(() => {});
+
     try {
       while (true) {
         if (overallController.signal.aborted) {
@@ -850,6 +913,7 @@ export async function saveAttachment(
         let readResult: { done: boolean; value?: Uint8Array };
         try {
           readResult = await Promise.race([
+            overallAbortPromise,
             reader.read(),
             new Promise<never>((_, rejectTimeout) => {
               idleTimer = setTimeout(() => {
@@ -868,6 +932,11 @@ export async function saveAttachment(
           if (idleTimer) clearTimeout(idleTimer);
         }
 
+        if (overallController.signal.aborted) {
+          throw overallController.signal.reason instanceof Error
+            ? overallController.signal.reason
+            : new Error('Download aborted');
+        }
         if (readResult.done) break;
         const chunk = readResult.value;
         if (!chunk || chunk.byteLength === 0) continue;
@@ -891,7 +960,7 @@ export async function saveAttachment(
 
         if (writeStreamError) throw writeStreamError;
         if (!ws.write(chunk)) {
-          await once(ws, 'drain');
+          await Promise.race([once(ws, 'drain'), overallAbortPromise]);
           if (writeStreamError) throw writeStreamError;
         }
       }
@@ -920,6 +989,10 @@ export async function saveAttachment(
       await reader.cancel().catch(() => {});
       await destroyAndCleanupTempFile(ws, partPath);
       throw error;
+    } finally {
+      if (onOverallAbortInLoop) {
+        overallController.signal.removeEventListener('abort', onOverallAbortInLoop);
+      }
     }
   } finally {
     clearTimeout(overallTimer);
@@ -961,9 +1034,56 @@ const SCHEME_CHAR_RE = /[a-zA-Z0-9+.-]/;
 const BARE_URI_STOP_CHAR_RE = /[\s<>，。；：！？、（）《》【】「」『』“”‘’]/;
 const BARE_URI_TRAILING_PUNCT_RE = /^[.,;:!?'"\}]$/;
 const PUBLIC_LINK_SCHEMES = new Set(['http', 'https']);
+const FILE_EXT_END_RE = /\.(?:[a-zA-Z][a-zA-Z0-9]{0,9}|7z)(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)?$/;
 
 function isAsciiLetter(code: number): boolean {
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isNonPublicHttpUrl(rawUrl: string): boolean {
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    const hostMatch = /^https?:\/\/(\[[^\]]*\]|[^/?#\s]+)/i.exec(rawUrl);
+    if (!hostMatch) return false;
+    let rawHost = hostMatch[1].toLowerCase();
+    if (!rawHost.startsWith('[')) {
+      rawHost = rawHost.replace(/:\d+$/, '');
+    }
+    rawHost = stripTrailingDots(rawHost);
+    if (
+      rawHost === 'localhost' ||
+      rawHost.endsWith('.localhost') ||
+      rawHost.endsWith('.local') ||
+      rawHost.endsWith('.internal')
+    ) {
+      return true;
+    }
+    if (rawHost.startsWith('[') || rawHost.includes(':') || /^\d{1,3}(\.\d{1,3}){3}$/.test(rawHost)) {
+      return isBlockedIpAddress(rawHost);
+    }
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const host = stripTrailingDots(parsed.hostname.toLowerCase());
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (host.startsWith('[') || host.includes(':') || /^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+    return isBlockedIpAddress(host);
+  }
+  return false;
+}
+
+function desensitizeNonPublicHttpUrl(rawUrl: string): string {
+  return rawUrl.replace(/^https?:\/\//i, '');
 }
 
 function isAlreadyBracketWrapped(label: string): boolean {
@@ -987,10 +1107,70 @@ function isAlreadyBracketWrapped(label: string): boolean {
   return depth === 0;
 }
 
-function formatSanitizedLinkLabel(rawLabel: string): string {
+function formatSanitizedLinkLabel(rawLabel: string, fallback = '「内部链接」'): string {
   const label = rawLabel.trim();
-  if (!label) return '';
+  if (!label) return fallback;
   return isAlreadyBracketWrapped(label) ? label : `「${label}」`;
+}
+
+function extendBareFileUriEnd(text: string, initialEnd: number, prefixEnd: number): number {
+  const initialSlice = text.slice(prefixEnd, initialEnd);
+  if (FILE_EXT_END_RE.test(initialSlice)) {
+    return initialEnd;
+  }
+  let bestEnd = initialEnd;
+  let scan = initialEnd;
+  for (let step = 0; step < 8; step++) {
+    if (scan >= text.length || text[scan] !== ' ') break;
+    const tokStart = scan + 1;
+    if (tokStart >= text.length || BARE_URI_STOP_CHAR_RE.test(text[tokStart])) break;
+    if (BARE_URI_PREFIX_RE.test(text.slice(tokStart, tokStart + 40))) break;
+
+    let tokEnd = tokStart;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    while (tokEnd < text.length) {
+      const cur = text[tokEnd];
+      if (BARE_URI_STOP_CHAR_RE.test(cur)) break;
+      if (cur === '(') {
+        parenDepth++;
+      } else if (cur === ')') {
+        if (parenDepth === 0) break;
+        parenDepth--;
+      } else if (cur === '[') {
+        bracketDepth++;
+      } else if (cur === ']') {
+        if (bracketDepth === 0) break;
+        bracketDepth--;
+      }
+      tokEnd++;
+    }
+    let tokTrimmedEnd = tokEnd;
+    while (tokTrimmedEnd > tokStart) {
+      const lastChar = text[tokTrimmedEnd - 1];
+      if (lastChar && BARE_URI_TRAILING_PUNCT_RE.test(lastChar)) {
+        tokTrimmedEnd--;
+        continue;
+      }
+      break;
+    }
+    if (tokTrimmedEnd <= tokStart) break;
+
+    const token = text.slice(tokStart, tokTrimmedEnd);
+    if (FILE_EXT_END_RE.test(token)) {
+      bestEnd = tokTrimmedEnd;
+      break;
+    }
+    if (token.includes('/') || token.includes('\\')) {
+      bestEnd = tokTrimmedEnd;
+    }
+    if (tokTrimmedEnd < tokEnd) {
+      // Hit trailing sentence punctuation right after this token
+      break;
+    }
+    scan = tokEnd;
+  }
+  return bestEnd;
 }
 
 function findClosingBackticks(text: string, startAfterOpen: number, tickLen: number, limit: number): number {
@@ -1093,8 +1273,15 @@ function tryParseMarkdownLink(
 
   const scheme = schemeMatch[1].toLowerCase();
   const afterColonIdx = schemeStart + schemeMatch[0].length;
-  const isPublic = PUBLIC_LINK_SCHEMES.has(scheme);
-  const shouldRewrite = !isPublic || Boolean(options.stripAllMarkdownLinks);
+  const isPublicScheme = PUBLIC_LINK_SCHEMES.has(scheme);
+
+  const buildReplacement = (rawDest: string, fullSlice: string): string => {
+    const nonPublicHttp = isPublicScheme && isNonPublicHttpUrl(rawDest);
+    const shouldRewrite = !isPublicScheme || nonPublicHttp || Boolean(options.stripAllMarkdownLinks);
+    if (!shouldRewrite) return fullSlice;
+    const fallback = nonPublicHttp ? desensitizeNonPublicHttpUrl(rawDest) || '「内部链接」' : '「内部链接」';
+    return formatSanitizedLinkLabel(label, fallback);
+  };
 
   if (isAngle) {
     let k = afterColonIdx;
@@ -1108,15 +1295,22 @@ function tryParseMarkdownLink(
         if (k === afterColonIdx) return null;
         const closeParen = parseOptionalLinkTitleEnd(text, k + 1);
         if (closeParen === -1) return null;
+        const rawDest = text.slice(schemeStart, k).trim();
         return {
           end: closeParen + 1,
-          replacement: shouldRewrite ? formatSanitizedLinkLabel(label) : text.slice(startIndex, closeParen + 1),
+          replacement: buildReplacement(rawDest, text.slice(startIndex, closeParen + 1)),
         };
       }
       k++;
     }
-    if (k === text.length && options.streaming && shouldRewrite) {
-      return { end: text.length, replacement: formatSanitizedLinkLabel(label) };
+    if (k === text.length && options.streaming) {
+      const partialDest = text.slice(schemeStart, text.length).trim();
+      const nonPublicHttp = isPublicScheme && isNonPublicHttpUrl(partialDest);
+      const shouldRewrite = !isPublicScheme || nonPublicHttp || Boolean(options.stripAllMarkdownLinks);
+      if (shouldRewrite) {
+        const fallback = nonPublicHttp ? desensitizeNonPublicHttpUrl(partialDest) || '「内部链接」' : '「内部链接」';
+        return { end: text.length, replacement: formatSanitizedLinkLabel(label, fallback) };
+      }
     }
     return null;
   }
@@ -1143,9 +1337,10 @@ function tryParseMarkdownLink(
     if (ch === ')') {
       if (parenDepth === 0) {
         if (k === afterColonIdx) return null;
+        const rawDest = text.slice(schemeStart, k).trim();
         return {
           end: k + 1,
-          replacement: shouldRewrite ? formatSanitizedLinkLabel(label) : text.slice(startIndex, k + 1),
+          replacement: buildReplacement(rawDest, text.slice(startIndex, k + 1)),
         };
       }
       parenDepth--;
@@ -1155,12 +1350,13 @@ function tryParseMarkdownLink(
     if (ch === ' ' || ch === '\t') {
       const titleClose = parseOptionalLinkTitleEnd(text, k);
       if (titleClose !== -1 && k > afterColonIdx) {
+        const rawDest = text.slice(schemeStart, k).trim();
         return {
           end: titleClose + 1,
-          replacement: shouldRewrite ? formatSanitizedLinkLabel(label) : text.slice(startIndex, titleClose + 1),
+          replacement: buildReplacement(rawDest, text.slice(startIndex, titleClose + 1)),
         };
       }
-      if (scheme === 'file' || (!isPublic && text.slice(afterColonIdx, afterColonIdx + 2) === '//')) {
+      if (scheme === 'file' || (!isPublicScheme && text.slice(afterColonIdx, afterColonIdx + 2) === '//')) {
         k++;
         continue;
       }
@@ -1169,8 +1365,14 @@ function tryParseMarkdownLink(
     k++;
   }
 
-  if (k === text.length && options.streaming && shouldRewrite) {
-    return { end: text.length, replacement: formatSanitizedLinkLabel(label) };
+  if (k === text.length && options.streaming) {
+    const partialDest = text.slice(schemeStart, text.length).trim();
+    const nonPublicHttp = isPublicScheme && isNonPublicHttpUrl(partialDest);
+    const shouldRewrite = !isPublicScheme || nonPublicHttp || Boolean(options.stripAllMarkdownLinks);
+    if (shouldRewrite) {
+      const fallback = nonPublicHttp ? desensitizeNonPublicHttpUrl(partialDest) || '「内部链接」' : '「内部链接」';
+      return { end: text.length, replacement: formatSanitizedLinkLabel(label, fallback) };
+    }
   }
   return null;
 }
@@ -1178,8 +1380,9 @@ function tryParseMarkdownLink(
 /**
  * Sanitizes outbound QQ text so non-public internal protocol links (such as
  * `t3-thread://`, `file://`, `conversation://`, `vscode://`, `mailto:`, `javascript:`, etc.)
- * are rewritten to `「label」` (or `「内部链接」` for bare URIs) while preserving
- * fenced code blocks, inline code spans, and normal `http(s)://` links.
+ * and non-public local/private `http(s)` URLs (`localhost`, `127.0.0.1`, RFC1918, `[::1]`, etc.)
+ * are rewritten or desensitized while preserving fenced/indented code blocks, inline code spans,
+ * and normal public `http(s)://` links.
  */
 export function sanitizeOutboundQQText(
   text: string,
@@ -1190,6 +1393,8 @@ export function sanitizeOutboundQQText(
   let out = '';
   let i = 0;
   let atLineStart = true;
+  let prevLineWasBlank = true;
+  let inIndentedCode = false;
   let inFence: { char: '`' | '~'; len: number } | null = null;
 
   while (i < text.length) {
@@ -1212,6 +1417,26 @@ export function sanitizeOutboundQQText(
         out += text.slice(i, lineSliceEnd);
         i = lineSliceEnd;
         atLineStart = true;
+        prevLineWasBlank = false;
+        inIndentedCode = false;
+        continue;
+      }
+
+      if (/^[ \t]*$/.test(line)) {
+        out += text.slice(i, lineSliceEnd);
+        i = lineSliceEnd;
+        atLineStart = true;
+        prevLineWasBlank = true;
+        inIndentedCode = false;
+        continue;
+      }
+
+      if ((prevLineWasBlank || inIndentedCode) && /^(?: {4}|\t)/.test(line)) {
+        out += text.slice(i, lineSliceEnd);
+        i = lineSliceEnd;
+        atLineStart = true;
+        prevLineWasBlank = false;
+        inIndentedCode = true;
         continue;
       }
 
@@ -1225,9 +1450,13 @@ export function sanitizeOutboundQQText(
           out += text.slice(i, lineSliceEnd);
           i = lineSliceEnd;
           atLineStart = true;
+          prevLineWasBlank = false;
+          inIndentedCode = false;
           continue;
         }
       }
+      prevLineWasBlank = false;
+      inIndentedCode = false;
       atLineStart = false;
     }
 
@@ -1252,6 +1481,10 @@ export function sanitizeOutboundQQText(
       if (closeTick !== -1 && !text.slice(i, closeTick).includes('\n\n')) {
         out += text.slice(i, closeTick + tickLen);
         i = closeTick + tickLen;
+      } else if (options.streaming && !text.slice(i + tickLen).includes('\n\n')) {
+        // Streaming mode: preserve unclosed inline backtick span verbatim to EOF to avoid flicker
+        out += text.slice(i);
+        i = text.length;
       } else {
         out += text.slice(i, i + tickLen);
         i += tickLen;
@@ -1279,18 +1512,26 @@ export function sanitizeOutboundQQText(
           : null);
       if (autolinkMatch) {
         const scheme = autolinkMatch[1].toLowerCase();
-        if (!PUBLIC_LINK_SCHEMES.has(scheme)) {
-          const bodyStart = i + 1 + autolinkMatch[0].length;
-          let end = bodyStart;
-          while (end < text.length && !/[\s<>]/.test(text[end])) end++;
-          if (end < text.length && text[end] === '>' && end > bodyStart) {
+        const bodyStart = i + 1 + autolinkMatch[0].length;
+        let end = bodyStart;
+        while (end < text.length && !/[\s<>]/.test(text[end])) end++;
+        const isClosed = end < text.length && text[end] === '>' && end > bodyStart;
+        const isStreamingOpen = end === text.length && Boolean(options.streaming);
+        if (isClosed || isStreamingOpen) {
+          const rawUri = text.slice(i + 1, end);
+          if (!PUBLIC_LINK_SCHEMES.has(scheme)) {
             out += '「内部链接」';
-            i = end + 1;
+            i = isClosed ? end + 1 : text.length;
             continue;
           }
-          if (end === text.length && options.streaming) {
-            out += '「内部链接」';
-            i = text.length;
+          if (isNonPublicHttpUrl(rawUri)) {
+            out += desensitizeNonPublicHttpUrl(rawUri) || '「内部链接」';
+            i = isClosed ? end + 1 : text.length;
+            continue;
+          }
+          if (isClosed) {
+            out += text.slice(i, end + 1);
+            i = end + 1;
             continue;
           }
         }
@@ -1332,11 +1573,21 @@ export function sanitizeOutboundQQText(
           break;
         }
 
+        if (scheme === 'file' && trimmedEnd === end && end > prefixEnd) {
+          trimmedEnd = extendBareFileUriEnd(text, end, prefixEnd);
+        }
+
         if (PUBLIC_LINK_SCHEMES.has(scheme)) {
+          const publicEnd = trimmedEnd > prefixEnd ? trimmedEnd : prefixEnd;
+          const rawUrl = text.slice(i, publicEnd);
+          if (trimmedEnd > prefixEnd && isNonPublicHttpUrl(rawUrl)) {
+            out += desensitizeNonPublicHttpUrl(rawUrl) || '「内部链接」';
+            i = publicEnd;
+            continue;
+          }
           // Consume the entire public http(s):// URL atomically so query parameters like
           // `https://example.com/open?target=vscode://file/a` are never partially mangled.
-          const publicEnd = trimmedEnd > prefixEnd ? trimmedEnd : prefixEnd;
-          out += text.slice(i, publicEnd);
+          out += rawUrl;
           i = publicEnd;
           continue;
         }

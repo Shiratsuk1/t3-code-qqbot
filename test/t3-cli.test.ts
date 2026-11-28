@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { parseWindowsT3Cmd, resolveT3Command, sanitizeChildEnv } from '../src/t3-cli.ts';
+import { parseWindowsT3Cmd, resolveT3Command, sanitizeChildEnv, T3Cli } from '../src/t3-cli.ts';
 
 const SAMPLE_T3_CMD = `@echo off
 rem Written by T3 Code: runs the desktop app's bundled t3 CLI.
@@ -85,5 +85,46 @@ test('resolveT3Command auto-detects Windows t3.cmd and Linux ~/.t3/bin/t3', asyn
     assert.deepEqual(linuxResolved.prefix, []);
   } finally {
     await rm(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('T3Cli.resolve does not cache rejected promises and succeeds once underlying failure recovers', async () => {
+  let attempts = 0;
+  const cli = new T3Cli(
+    { origin: 'http://127.0.0.1:3773', executable: 'auto', prefix: [], env: {} },
+    {},
+    async () => {
+      attempts++;
+      if (attempts === 1) {
+        throw new Error('transient t3.cmd missing');
+      }
+      return { executable: '/usr/local/bin/t3', prefix: [], env: {} };
+    },
+  );
+
+  await assert.rejects(() => cli.resolve(), /transient t3\.cmd missing/);
+  assert.equal(attempts, 1);
+
+  const recovered = await cli.resolve();
+  assert.equal(recovered.executable, '/usr/local/bin/t3');
+  assert.equal(attempts, 2);
+
+  // Subsequent call uses cached resolved promise
+  const cached = await cli.resolve();
+  assert.equal(cached.executable, '/usr/local/bin/t3');
+  assert.equal(attempts, 2);
+
+  if (process.platform === 'win32') {
+    const dir = await mkdtemp(join(tmpdir(), 't3-cli-recover-'));
+    try {
+      const cmdPath = join(dir, 't3.cmd');
+      const winCli = new T3Cli({ origin: 'http://127.0.0.1:3773', executable: cmdPath, prefix: [], env: {} }, {});
+      await assert.rejects(() => winCli.resolve(), /ENOENT/);
+      await writeFile(cmdPath, SAMPLE_T3_CMD, 'utf8');
+      const resolved = await winCli.resolve();
+      assert.equal(resolved.executable, 'C:\\Users\\Alice\\AppData\\Local\\Programs\\t3code\\T3 Code (Beta).exe');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 });

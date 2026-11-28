@@ -51,9 +51,79 @@ class McpHttpError extends Error {
   }
 }
 
+export type JsonRpcResponseBody = {
+  id?: string | number | null;
+  error?: { code: number; message?: string };
+  result?: any;
+};
+
+/**
+ * Parses an SSE (`text/event-stream`) payload and returns the JSON-RPC response frame
+ * matching `expectedId`, supporting multiline `data:` fields and ignoring notifications.
+ */
+export function parseSseJsonRpcResponse(
+  sseText: string,
+  expectedId: number,
+  method: string,
+): JsonRpcResponseBody {
+  const lines = sseText.split(/\r?\n/);
+  let dataLines: string[] = [];
+  let sawAnyData = false;
+  let lastParseError: unknown;
+
+  const inspectPayload = (payload: string): JsonRpcResponseBody | null => {
+    const trimmed = payload.trim();
+    if (!trimmed) return null;
+    sawAnyData = true;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (error) {
+      lastParseError = error;
+      return null;
+    }
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    for (const item of items) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const msg = item as JsonRpcResponseBody;
+      if (msg.id !== undefined && msg.id !== null && String(msg.id) === String(expectedId)) {
+        return msg;
+      }
+    }
+    return null;
+  };
+
+  for (let i = 0; i <= lines.length; i++) {
+    const line = i < lines.length ? lines[i] : '';
+    if (line === '') {
+      if (dataLines.length > 0) {
+        const matched = inspectPayload(dataLines.join('\n'));
+        dataLines = [];
+        if (matched) return matched;
+      }
+      continue;
+    }
+    if (line.startsWith(':')) continue;
+    if (line.startsWith('data:')) {
+      dataLines.push(line.startsWith('data: ') ? line.slice(6) : line.slice(5));
+    }
+  }
+
+  if (!sawAnyData) {
+    throw new Error(`T3 MCP ${method} returned empty SSE stream`);
+  }
+  if (lastParseError instanceof Error) {
+    throw new Error(
+      `T3 MCP ${method} returned no matching JSON-RPC response (id=${expectedId}) in SSE stream: ${lastParseError.message}`,
+    );
+  }
+  throw new Error(`T3 MCP ${method} returned no matching JSON-RPC response (id=${expectedId}) in SSE stream`);
+}
+
 export class Observer {
   private state: McpSessionState | null = null;
   private connecting?: Promise<McpSessionState>;
+  private closed = false;
   private id = 0;
   private readonly url: string;
   private readonly issue: () => Promise<{ token: string; sessionId?: string }>;
@@ -76,6 +146,7 @@ export class Observer {
     params?: object,
     notification = false,
   ): Promise<{ result?: any; newSessionId?: string | null }> {
+    const requestId = !notification ? ++this.id : undefined;
     const response = await fetch(this.url, {
       method: 'POST',
       signal: AbortSignal.timeout(15_000),
@@ -89,7 +160,7 @@ export class Observer {
         jsonrpc: '2.0',
         method,
         params,
-        ...(!notification ? { id: ++this.id } : {}),
+        ...(requestId !== undefined ? { id: requestId } : {}),
       }),
     });
     if (!response.ok) {
@@ -102,19 +173,12 @@ export class Observer {
       return { newSessionId };
     }
     const contentType = response.headers.get('content-type') ?? '';
-    let body: { error?: { code: number; message?: string }; result?: any };
+    let body: JsonRpcResponseBody;
     if (contentType.includes('text/event-stream')) {
       const text = await response.text();
-      const dataLine = text
-        .split(/\r?\n/)
-        .filter(line => line.startsWith('data:'))
-        .map(line => line.slice(5).trim())
-        .filter(Boolean)
-        .at(-1);
-      if (!dataLine) throw new Error(`T3 MCP ${method} returned empty SSE stream`);
-      body = JSON.parse(dataLine);
+      body = parseSseJsonRpcResponse(text, requestId!, method);
     } else {
-      body = (await response.json()) as { error?: { code: number; message?: string }; result?: any };
+      body = (await response.json()) as JsonRpcResponseBody;
     }
     if (body.error) {
       throw new Error(
@@ -124,22 +188,65 @@ export class Observer {
     return { result: body.result, newSessionId };
   }
 
-  private async connect(force = false): Promise<McpSessionState> {
+  private async connect(force = false, staleAuthId?: string): Promise<McpSessionState> {
+    if (this.closed) {
+      if (staleAuthId && this.revoke) {
+        await this.revoke(staleAuthId).catch(() => {});
+      }
+      throw new Error('T3 MCP observer is closed');
+    }
     if (!force && this.state && Date.now() < this.state.renewAt) {
       return this.state;
     }
     if (!this.connecting) {
-      const previousAuthId = this.state?.authSessionId;
+      const previousAuthId = staleAuthId ?? this.state?.authSessionId;
       this.connecting = (async () => {
         const issued = await this.issue();
-        if (!issued.token) throw new Error('T3 MCP session returned no bearer token');
-        const init = await this.rpcWith(issued.token, null, 'initialize', {
-          protocolVersion: '2025-06-18',
-          capabilities: {},
-          clientInfo: { name: 't3-code-qqbot', version: APP_VERSION },
-        });
-        if (!init.newSessionId) throw new Error('T3 MCP did not return an mcp-session-id header');
-        await this.rpcWith(issued.token, init.newSessionId, 'notifications/initialized', undefined, true);
+        if (!issued.token) {
+          if (issued.sessionId && this.revoke) {
+            await this.revoke(issued.sessionId).catch(() => {});
+          }
+          if (staleAuthId && staleAuthId !== issued.sessionId && this.revoke) {
+            await this.revoke(staleAuthId).catch(() => {});
+          }
+          throw new Error('T3 MCP session returned no bearer token');
+        }
+        if (this.closed) {
+          if (issued.sessionId && this.revoke) {
+            await this.revoke(issued.sessionId).catch(() => {});
+          }
+          if (staleAuthId && staleAuthId !== issued.sessionId && this.revoke) {
+            await this.revoke(staleAuthId).catch(() => {});
+          }
+          throw new Error('T3 MCP observer is closed');
+        }
+        let init: { result?: any; newSessionId?: string | null };
+        try {
+          init = await this.rpcWith(issued.token, null, 'initialize', {
+            protocolVersion: '2025-06-18',
+            capabilities: {},
+            clientInfo: { name: 't3-code-qqbot', version: APP_VERSION },
+          });
+          if (!init.newSessionId) throw new Error('T3 MCP did not return an mcp-session-id header');
+          await this.rpcWith(issued.token, init.newSessionId, 'notifications/initialized', undefined, true);
+        } catch (error) {
+          if (issued.sessionId && this.revoke) {
+            await this.revoke(issued.sessionId).catch(() => {});
+          }
+          if (staleAuthId && staleAuthId !== issued.sessionId && this.revoke) {
+            await this.revoke(staleAuthId).catch(() => {});
+          }
+          throw error;
+        }
+        if (this.closed) {
+          if (issued.sessionId && this.revoke) {
+            await this.revoke(issued.sessionId).catch(() => {});
+          }
+          if (previousAuthId && previousAuthId !== issued.sessionId && this.revoke) {
+            await this.revoke(previousAuthId).catch(() => {});
+          }
+          throw new Error('T3 MCP observer is closed');
+        }
         const next: McpSessionState = {
           token: issued.token,
           sessionId: init.newSessionId,
@@ -148,17 +255,33 @@ export class Observer {
         };
         this.state = next;
         if (previousAuthId && previousAuthId !== issued.sessionId && this.revoke) {
-          void this.revoke(previousAuthId).catch(() => {});
+          await this.revoke(previousAuthId).catch(() => {});
         }
         return next;
       })().finally(() => {
         this.connecting = undefined;
       });
+    } else if (staleAuthId && this.revoke) {
+      return this.connecting.then(
+        async next => {
+          if (staleAuthId !== next.authSessionId && this.revoke) {
+            await this.revoke(staleAuthId).catch(() => {});
+          }
+          return next;
+        },
+        async error => {
+          if (this.revoke) {
+            await this.revoke(staleAuthId).catch(() => {});
+          }
+          throw error;
+        },
+      );
     }
     return this.connecting;
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     const authId = this.state?.authSessionId;
     this.state = null;
     if (authId && this.revoke) {
@@ -173,8 +296,9 @@ export class Observer {
       ({ result } = await this.rpcWith(session.token, session.sessionId, 'tools/call', { name, arguments: args }));
     } catch (error) {
       if (error instanceof McpHttpError && (error.status === 401 || error.status === 404)) {
+        const staleAuthId = session.authSessionId ?? this.state?.authSessionId;
         if (this.state === session) this.state = null;
-        session = await this.connect(true);
+        session = await this.connect(true, staleAuthId);
         ({ result } = await this.rpcWith(session.token, session.sessionId, 'tools/call', { name, arguments: args }));
       } else {
         throw error;

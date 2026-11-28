@@ -196,14 +196,28 @@ export class T3Cli {
   private resolvedPromise?: Promise<ResolvedT3Command>;
   private readonly t3Config: ResolvedPluginConfig['t3'];
   private readonly baseEnv: Record<string, string | undefined>;
+  private readonly resolveImpl: typeof resolveT3Command;
 
-  constructor(t3Config: ResolvedPluginConfig['t3'], baseEnv: NodeJS.ProcessEnv = process.env) {
+  constructor(
+    t3Config: ResolvedPluginConfig['t3'],
+    baseEnv: NodeJS.ProcessEnv = process.env,
+    resolveImpl: typeof resolveT3Command = resolveT3Command,
+  ) {
     this.t3Config = t3Config;
     this.baseEnv = sanitizeChildEnv(baseEnv);
+    this.resolveImpl = resolveImpl;
   }
 
   async resolve(): Promise<ResolvedT3Command> {
-    this.resolvedPromise ??= resolveT3Command(this.t3Config, { env: this.baseEnv });
+    if (!this.resolvedPromise) {
+      const pending = this.resolveImpl(this.t3Config, { env: this.baseEnv }).catch(error => {
+        if (this.resolvedPromise === pending) {
+          this.resolvedPromise = undefined;
+        }
+        throw error;
+      });
+      this.resolvedPromise = pending;
+    }
     return this.resolvedPromise;
   }
 

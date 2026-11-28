@@ -290,10 +290,10 @@ test('sanitizeOutboundQQText rewrites non-public Markdown links, avoids double b
     sanitizeOutboundQQText('查看 [「示例会话」](t3-thread://v2/demo-thread-001/mcp:1) 与 [ 「备忘」 ](file:///C:/a.md)'),
     '查看 「示例会话」 与 「备忘」',
   );
-  // Empty/whitespace labels dropped cleanly
+  // Empty/whitespace labels fallback to 「内部链接」 so messages are never silently dropped
   assert.equal(
     sanitizeOutboundQQText('前[](t3-thread://v2/abc)中[   ](file:///a.txt)后'),
-    '前中后',
+    '前「内部链接」中「内部链接」后',
   );
   // All common non-public schemes
   assert.equal(
@@ -415,7 +415,7 @@ test('sanitizeOutboundQQText handles streaming incomplete links and bare interna
   );
   assert.equal(
     sanitizeOutboundQQText('正在整理 [](t3-thread://v2/demo-thread', { streaming: true }),
-    '正在整理 ',
+    '正在整理 「内部链接」',
   );
   // Streaming incomplete https:// link is preserved when stripAllMarkdownLinks is false
   assert.equal(
@@ -679,4 +679,213 @@ test('sanitizeOutboundQQText handles IPv6/port bare URIs, spaces in non-public s
     sanitizeOutboundQQText('正在打开 [应用](vscode://file/C:/Program Files/demo', { streaming: true }),
     '正在打开 「应用」',
   );
+});
+
+test('safeArtifact strictly tightens maxBytes, wraps ENOENT without leaking host path, and distinguishes empty vs directory', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-safe-'));
+  const inside = join(dir, 'workspace');
+  const subdir = join(inside, 'nested-dir');
+  await mkdir(subdir, { recursive: true });
+  await writeFile(join(inside, 'empty.txt'), Buffer.alloc(0));
+  const over20mVoice = join(inside, 'voice-21m.silk');
+  const fh = await open(over20mVoice, 'w');
+  await fh.truncate(21 * 1024 * 1024);
+  await fh.close();
+
+  try {
+    // Tightening only: passing maxBytes > QQ per-type ceiling (20 MiB for voice) MUST still enforce 20 MiB
+    await assert.rejects(
+      () => safeArtifact(inside, 'voice-21m.silk', { maxBytes: 200 * 1024 * 1024 }),
+      err =>
+        err instanceof AttachmentError &&
+        err.code === 'OUTBOUND_SIZE_EXCEEDED' &&
+        err.details.maxBytes === 20 * 1024 * 1024 &&
+        /语音/.test(err.message) &&
+        /20 MiB/.test(err.message),
+    );
+
+    // ENOENT wrapped as OUTBOUND_INVALID_FILE without exposing full host absolute path
+    await assert.rejects(
+      () => safeArtifact(inside, 'missing-report.pdf'),
+      err =>
+        err instanceof AttachmentError &&
+        err.code === 'OUTBOUND_INVALID_FILE' &&
+        /找不到待发送文件/.test(err.message) &&
+        err.message.includes('missing-report.pdf') &&
+        !err.message.includes(inside),
+    );
+
+    // Directory produces distinct Chinese error
+    await assert.rejects(
+      () => safeArtifact(inside, 'nested-dir'),
+      err =>
+        err instanceof AttachmentError &&
+        err.code === 'OUTBOUND_INVALID_FILE' &&
+        /目录或非普通文件/.test(err.message),
+    );
+
+    // Empty file produces distinct Chinese error mentioning 0 B
+    await assert.rejects(
+      () => safeArtifact(inside, 'empty.txt'),
+      err =>
+        err instanceof AttachmentError &&
+        err.code === 'OUTBOUND_INVALID_FILE' &&
+        /空文件/.test(err.message) &&
+        /0 B/.test(err.message),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('sanitizeOutboundQQText desensitizes non-public http(s) URLs, preserves streaming unclosed backticks, indented code blocks, and spaced file:// paths', () => {
+  // Non-public http(s) Markdown links with and without labels
+  assert.equal(
+    sanitizeOutboundQQText(
+      '访问 [本地服务](http://localhost:3000/api) 与 [](http://localhost:3000) 及 [内网](https://192.168.1.10:8443/panel)',
+    ),
+    '访问 「本地服务」 与 localhost:3000 及 「内网」',
+  );
+  // Non-public http(s) angle-bracket autolinks & bare URLs (localhost, *.localhost, 127/8, 0.0.0.0, [::1], RFC1918, link-local, ULA)
+  assert.equal(
+    sanitizeOutboundQQText(
+      [
+        '<http://localhost:3000>',
+        '<https://app.localhost:5173/dev>',
+        'http://127.0.0.1:3773/health',
+        'http://0.0.0.0:8080/status',
+        'http://[::1]:3773/health',
+        'http://10.0.0.5:9000/metrics',
+        'http://172.16.0.8/internal',
+        'http://192.168.31.2/admin',
+        'http://169.254.169.254/latest/meta-data',
+        'http://[fc00::1]:8000/a',
+        'http://[fe80::1]:8000/b。',
+      ].join(' '),
+    ),
+    [
+      'localhost:3000',
+      'app.localhost:5173/dev',
+      '127.0.0.1:3773/health',
+      '0.0.0.0:8080/status',
+      '[::1]:3773/health',
+      '10.0.0.5:9000/metrics',
+      '172.16.0.8/internal',
+      '192.168.31.2/admin',
+      '169.254.169.254/latest/meta-data',
+      '[fc00::1]:8000/a',
+      '[fe80::1]:8000/b。',
+    ].join(' '),
+  );
+  // Public http(s) still preserved untouched
+  assert.equal(
+    sanitizeOutboundQQText('查看 <https://example.com/docs> 和 https://example.com/ok。'),
+    '查看 <https://example.com/docs> 和 https://example.com/ok。',
+  );
+
+  // Empty-label internal link outputs 「内部链接」
+  assert.equal(sanitizeOutboundQQText('[](file:///tmp/x)'), '「内部链接」');
+
+  // Streaming mode preserves unclosed inline backtick to EOF (no flicker), without blocking across paragraphs
+  assert.equal(
+    sanitizeOutboundQQText('正在输入 `file:///C:/Users/demo/a.ts', { streaming: true }),
+    '正在输入 `file:///C:/Users/demo/a.ts',
+  );
+  assert.equal(
+    sanitizeOutboundQQText('第一段未闭合 ` 示例\n\n第二段 [会话](t3-thread://v2/1)\n\n第三段 `http://127.0.0.1:3773', {
+      streaming: true,
+    }),
+    '第一段未闭合 ` 示例\n\n第二段 「会话」\n\n第三段 `http://127.0.0.1:3773',
+  );
+
+  // 4-space indented code blocks (after blank line or continuing indented block) preserve file:// and localhost URLs
+  const indentedBlock = [
+    '示例代码：',
+    '',
+    '    const uri = "file:///C:/Program Files/demo.txt";',
+    '    const url = "http://localhost:3000/health";',
+    '',
+    '正文中的 [文件](file:///tmp/out.txt) 与 http://127.0.0.1:3773/health。',
+  ].join('\n');
+  assert.equal(
+    sanitizeOutboundQQText(indentedBlock),
+    [
+      '示例代码：',
+      '',
+      '    const uri = "file:///C:/Program Files/demo.txt";',
+      '    const url = "http://localhost:3000/health";',
+      '',
+      '正文中的 「文件」 与 127.0.0.1:3773/health。',
+    ].join('\n'),
+  );
+
+  // Bare file:// paths with spaces swallowed up to extension / punctuation without eating trailing prose
+  assert.equal(
+    sanitizeOutboundQQText('请查看 file:///C:/Program Files/My App/index.ts。'),
+    '请查看 「内部链接」。',
+  );
+  assert.equal(
+    sanitizeOutboundQQText('位于 file:///C:/Program Files (x86)/My App/report (1).pdf#L10-L20 然后继续说明'),
+    '位于 「内部链接」 然后继续说明',
+  );
+  assert.equal(
+    sanitizeOutboundQQText('对比 file:///C:/a/b.ts 和 file:///D:/My Dir/c.ts 两个文件'),
+    '对比 「内部链接」 和 「内部链接」 两个文件',
+  );
+});
+
+test('saveAttachment interrupts reader.read() in real time on totalTimeoutMs and external AbortSignal and cleans up .part', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-abort-'));
+  const hosts = new Set(['video.nt.qq.com']);
+
+  const hangingBodyFetch: typeof fetch = async () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(Buffer.from('000000186674797069736f6d', 'hex'));
+          // Never enqueues another chunk or closes
+        },
+      }),
+      { status: 200 },
+    );
+
+  try {
+    // 1. totalTimeoutMs (80ms) interrupts even when idleTimeoutMs is much longer (5000ms)
+    const t0 = Date.now();
+    await assert.rejects(
+      () =>
+        saveAttachment({ url: 'https://video.nt.qq.com/slow.mp4', filename: 'slow.mp4' }, dir, 0, hosts, {
+          fetchImpl: hangingBodyFetch,
+          idleTimeoutMs: 5_000,
+          totalTimeoutMs: 80,
+        }),
+      err => err instanceof AttachmentError && err.code === 'DOWNLOAD_TIMEOUT',
+    );
+    assert.ok(Date.now() - t0 < 1_500, 'totalTimeoutMs must abort pending reader.read() immediately');
+
+    // 2. External AbortSignal interrupts pending reader.read() immediately
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error('user-cancelled-download')), 50);
+    const t1 = Date.now();
+    await assert.rejects(
+      () =>
+        saveAttachment({ url: 'https://video.nt.qq.com/cancel.mp4', filename: 'cancel.mp4' }, dir, 1, hosts, {
+          fetchImpl: hangingBodyFetch,
+          idleTimeoutMs: 5_000,
+          totalTimeoutMs: 5_000,
+          signal: ac.signal,
+        }),
+      /user-cancelled-download/,
+    );
+    assert.ok(Date.now() - t1 < 1_500, 'external AbortSignal must abort pending reader.read() immediately');
+
+    const remaining = await readdir(dir);
+    assert.equal(
+      remaining.some(f => f.endsWith('.part')),
+      false,
+      `Expected zero leftover .part files, found: ${remaining.join(', ')}`,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

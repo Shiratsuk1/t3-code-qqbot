@@ -16,6 +16,8 @@ const ACTIVE_RUN_STATUSES = new Set(['queued', 'preparing', 'starting', 'running
 const PENDING_ITEM_STATUSES = new Set(['pending', 'running', 'waiting']);
 const DEFAULT_OBSERVE_LIFETIME_MS = 40 * 60_000;
 const MAX_CONSECUTIVE_WS_FAILURES = 10;
+const DEFAULT_WS_PING_INTERVAL_MS = 30_000;
+const DEFAULT_WS_MAX_MISSED_PONGS = 2;
 
 type Projection = {
   runs: { id: string; userMessageId?: string }[];
@@ -605,6 +607,8 @@ export async function readReply(
   options: {
     afterSequence?: number;
     lifetimeMs?: number;
+    pingIntervalMs?: number;
+    maxMissedPongs?: number;
     signal?: AbortSignal;
     onMessage?: (item: ReplyMessage) => Promise<void>;
     onUpdate?: (item: ReplyMessage) => void;
@@ -618,13 +622,18 @@ export async function readReply(
   backgroundTaskIds: string[];
 }> {
   const deadline = Date.now() + (options.lifetimeMs ?? DEFAULT_OBSERVE_LIFETIME_MS);
+  const pingIntervalMs = options.pingIntervalMs ?? DEFAULT_WS_PING_INTERVAL_MS;
+  const maxMissedPongs = options.maxMissedPongs ?? DEFAULT_WS_MAX_MISSED_PONGS;
   const textByItem = new Map<string, TurnItem>();
+  const subagentStateById = new Map<string, { ts: number; terminal: boolean }>();
   const pendingSubagents = new Set<string>();
   let cursor = options.afterSequence;
   let final: RunState | undefined;
   const scheduled = new Set<string>();
   let delivery = Promise.resolve();
   let deliveryError: unknown;
+
+  const hasCollectedBody = () => [...textByItem.values()].some(item => Boolean(item.text?.trim()));
 
   const queueMessage = (item: TurnItem) => {
     if (!options.onMessage || !item.text?.trim() || scheduled.has(item.id)) return;
@@ -640,6 +649,29 @@ export async function readReply(
   const keepItem = (item: TurnItem) => {
     if (item.runId !== runId) return;
     if (item.type === 'assistant_message') {
+      const existing = textByItem.get(item.id);
+      if (existing) {
+        const prevTs = Date.parse(existing.updatedAt);
+        const nextTs = Date.parse(item.updatedAt);
+        const prevTerminal = TERMINAL_RUN_STATUSES.has(existing.status);
+        const nextTerminal = TERMINAL_RUN_STATUSES.has(item.status);
+        if (Number.isFinite(prevTs) && Number.isFinite(nextTs) && nextTs < prevTs) {
+          return;
+        }
+        if (prevTerminal && !nextTerminal) {
+          return;
+        }
+        if (
+          !prevTerminal &&
+          !nextTerminal &&
+          Number.isFinite(prevTs) &&
+          Number.isFinite(nextTs) &&
+          nextTs === prevTs &&
+          (item.text?.length ?? 0) < (existing.text?.length ?? 0)
+        ) {
+          return;
+        }
+      }
       textByItem.set(item.id, item);
       if (item.status === 'completed') queueMessage(item);
       if (!TERMINAL_RUN_STATUSES.has(item.status) && item.text?.trim() && !scheduled.has(item.id)) {
@@ -647,9 +679,21 @@ export async function readReply(
       }
     }
     if (item.type === 'subagent') {
+      const nextTs = Date.parse(item.updatedAt);
+      const nextTerminal = TERMINAL_RUN_STATUSES.has(item.status);
+      const prev = subagentStateById.get(item.id);
+      if (prev) {
+        if (Number.isFinite(prev.ts) && Number.isFinite(nextTs) && nextTs < prev.ts) {
+          return;
+        }
+        if (prev.terminal && !nextTerminal) {
+          return;
+        }
+      }
+      subagentStateById.set(item.id, { ts: nextTs, terminal: nextTerminal });
       if (PENDING_ITEM_STATUSES.has(item.status)) {
         pendingSubagents.add(item.id);
-      } else if (TERMINAL_RUN_STATUSES.has(item.status)) {
+      } else if (nextTerminal) {
         // Foreground subagents that finish before the parent turn ends are NOT background tasks
         pendingSubagents.delete(item.id);
       }
@@ -667,12 +711,12 @@ export async function readReply(
       const sortedItems = [...item.projection.turnItems].sort((a, b) => a.ordinal - b.ordinal);
       sortedItems.forEach(keepItem);
       item.projection.runs.forEach(keepRun);
-      cursor = item.snapshotSequence;
+      cursor = Math.max(cursor ?? 0, item.snapshotSequence);
     } else if (item.kind === 'event') {
       const event = item.event;
       if (event.type === 'turn-item.updated') keepItem(event.payload);
       if (event.type === 'run.updated') keepRun(event.payload);
-      cursor = item.sequence;
+      cursor = Math.max(cursor ?? 0, item.sequence);
     }
   };
 
@@ -687,12 +731,24 @@ export async function readReply(
       socket.on('error', ignoreLateError);
 
       let settled = false;
+      let missedPongs = 0;
+      let pingTimer: NodeJS.Timeout | undefined;
+      const stopPing = () => {
+        if (pingTimer) {
+          clearInterval(pingTimer);
+          pingTimer = undefined;
+        }
+      };
+
       const finish = (error?: Error) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        stopPing();
         options.signal?.removeEventListener('abort', onAbort);
-        socket.close();
+        if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+          socket.close();
+        }
         if (error) reject(error);
         else resolve();
       };
@@ -701,7 +757,33 @@ export async function readReply(
 
       const remaining = Math.max(1000, deadline - Date.now());
       const timer = setTimeout(() => finish(new Error('T3 reply observation expired')), remaining);
+
+      socket.on('pong', () => {
+        missedPongs = 0;
+      });
       socket.once('open', () => {
+        if (pingIntervalMs > 0) {
+          pingTimer = setInterval(() => {
+            if (settled || socket.readyState !== WebSocket.OPEN) {
+              stopPing();
+              return;
+            }
+            if (missedPongs >= maxMissedPongs) {
+              stopPing();
+              socket.terminate();
+              finish(new Error('T3 reply WebSocket ping timed out'));
+              return;
+            }
+            missedPongs++;
+            try {
+              socket.ping();
+            } catch (err) {
+              stopPing();
+              finish(err instanceof Error ? err : new Error('T3 reply WebSocket ping failed'));
+            }
+          }, pingIntervalMs);
+          pingTimer.unref?.();
+        }
         socket.send(
           JSON.stringify({
             _tag: 'Request',
@@ -751,6 +833,15 @@ export async function readReply(
         if (Date.now() >= deadline || failures >= MAX_CONSECUTIVE_WS_FAILURES) throw error;
         const backoffMs = Math.min(8_000, 250 * Math.pow(2, failures - 1));
         await sleep(backoffMs, undefined, { signal: options.signal }).catch(() => {});
+      }
+    }
+    if (final && final.status === 'completed' && !hasCollectedBody() && !options.signal?.aborted) {
+      const fallback = await withT3Socket(origin, token, rpc =>
+        rpc<{ turnItems?: TurnItem[]; runs?: RunState[] }>('orchestration.getThreadProjection', { threadId }),
+      ).catch(() => null);
+      if (fallback && Array.isArray(fallback.turnItems)) {
+        const sortedFallback = [...fallback.turnItems].sort((a, b) => a.ordinal - b.ordinal);
+        sortedFallback.forEach(keepItem);
       }
     }
   } finally {
