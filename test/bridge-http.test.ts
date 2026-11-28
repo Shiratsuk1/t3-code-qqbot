@@ -178,6 +178,12 @@ test('formatUserFacingBridgeError surfaces actionable Chinese reasons for every 
   const hostErr = new AttachmentError('HOST_NOT_ALLOWED', 'bad host', { host: 'cdn.example.net' });
   assert.match(formatUserFacingBridgeError(hostErr), /cdn\.example\.net.*attachmentHosts/);
 
+  const ssrfErr = new AttachmentError('HOST_NOT_ALLOWED', 'Blocked QQ attachment origin resolving to private/loopback IP: evil.test (127.0.0.1)', { host: 'evil.test' });
+  assert.match(formatUserFacingBridgeError(ssrfErr), /evil\.test.*反 SSRF/);
+
+  const dnsErr = new AttachmentError('DNS_FAILED', 'ENOTFOUND', { host: 'missing.example.net', fileName: 'doc.pdf' });
+  assert.match(formatUserFacingBridgeError(dnsErr), /doc\.pdf.*missing\.example\.net/);
+
   const timeoutErr = new AttachmentError('DOWNLOAD_TIMEOUT', 'stalled', { fileName: 'clip.mp4', timeoutMs: 30_000 });
   assert.match(formatUserFacingBridgeError(timeoutErr), /clip\.mp4.*30 秒/);
 
@@ -568,6 +574,179 @@ test('observeRun deduplicates repeated alternating live-bubble stream logger err
     );
   } finally {
     console.warn = origWarn;
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('observeRun handles multi-chunk C2C streaming, .delivered receipt idempotency, and partial recovery', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-stream-chunk-'));
+  const config = parseConfig(
+    {
+      stateDir: join(dir, 'state'),
+      t3: { origin: 'http://127.0.0.1:3773' },
+      bridge: { host: '127.0.0.1', port: 18999, maxMessageChars: 100 },
+      bindings: [],
+    },
+    join(dir, 'config.json'),
+  );
+
+  const part1 = '甲'.repeat(100);
+  const part2 = '乙'.repeat(45);
+  const fullText = part1 + part2;
+
+  const streamFrames: StreamMessageRequest[] = [];
+  const plainTexts: string[] = [];
+  let failSecondChunk = true;
+
+  const runtime = await createBridgeRuntime(
+    config,
+    { appId: 'app-1', appSecret: 'sec-1', bridgeSecret: 'secret-token' },
+    {
+      listen: false,
+      attachFileLogger: false,
+      withReadSession: fn => fn('test-token'),
+      sendC2CStreamMessage: async (_creds, _openid, req) => {
+        streamFrames.push({ ...req });
+        return { id: req.stream_msg_id ?? 'stream-chunk-bubble', timestamp: Date.now() };
+      },
+      sendText: async (_reply, text) => {
+        if (failSecondChunk) {
+          failSecondChunk = false;
+          throw new Error('simulated transient network drop on chunk 2');
+        }
+        plainTexts.push(text);
+        return { id: `plain-${plainTexts.length}` };
+      },
+      readReplyImpl: async (_origin, _token, _threadId, _runId, opts = {}) => {
+        const now = new Date().toISOString();
+        opts.onUpdate?.({ id: 'item-long', text: '甲'.repeat(40), updatedAt: now });
+        await new Promise(resolve => setTimeout(resolve, 15));
+        await opts.onMessage?.({ id: 'item-long', text: fullText, updatedAt: now });
+        return {
+          body: fullText,
+          status: 'completed',
+          completedAt: now,
+          lastBodyAt: Date.now(),
+          backgroundTaskIds: [],
+        };
+      },
+    },
+  );
+
+  try {
+    // First attempt: chunk 0 completes via stream DONE (receipt written), chunk 1 fails on sendText
+    await assert.rejects(
+      () =>
+        runtime.observeRun(
+          'key-chunk',
+          { scope: 'c2c', targetId: 'USER_C', msgId: 'MSG_C' },
+          'thread-c',
+          'run-chunk-1',
+          0,
+          true,
+        ),
+      /simulated transient network drop/,
+    );
+    const doneFrame = streamFrames.find(f => f.input_state === StreamInputState.DONE);
+    assert.ok(doneFrame);
+    assert.equal(doneFrame.content_raw, part1);
+    assert.equal(plainTexts.length, 0);
+
+    // Recovery run (live=false): chunk 0 skipped due to .delivered receipt, only chunk 1 delivered!
+    const framesBeforeRecover = streamFrames.length;
+    await runtime.observeRun(
+      'key-chunk',
+      { scope: 'c2c', targetId: 'USER_C', msgId: 'MSG_C' },
+      'thread-c',
+      'run-chunk-1',
+      0,
+      false,
+    );
+    assert.equal(streamFrames.length, framesBeforeRecover);
+    assert.deepEqual(plainTexts, [part2]);
+
+    // Second recovery run: both chunks already delivered -> 0 duplicate sends
+    await runtime.observeRun(
+      'key-chunk',
+      { scope: 'c2c', targetId: 'USER_C', msgId: 'MSG_C' },
+      'thread-c',
+      'run-chunk-1',
+      0,
+      false,
+    );
+    assert.equal(streamFrames.length, framesBeforeRecover);
+    assert.deepEqual(plainTexts, [part2]);
+  } finally {
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('observeRun awaits in-flight frame-0 failure before complete() and falls back cleanly without sending doomed index=1 DONE frame', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-stream-race-'));
+  const config = parseConfig(
+    {
+      stateDir: join(dir, 'state'),
+      t3: { origin: 'http://127.0.0.1:3773' },
+      bridge: { host: '127.0.0.1', port: 18999 },
+      bindings: [],
+    },
+    join(dir, 'config.json'),
+  );
+
+  const streamFrames: StreamMessageRequest[] = [];
+  const plainTexts: string[] = [];
+
+  const runtime = await createBridgeRuntime(
+    config,
+    { appId: 'app-1', appSecret: 'sec-1', bridgeSecret: 'secret-token' },
+    {
+      listen: false,
+      attachFileLogger: false,
+      withReadSession: fn => fn('test-token'),
+      sendC2CStreamMessage: async (_creds, _openid, req) => {
+        streamFrames.push({ ...req });
+        await new Promise(resolve => setTimeout(resolve, 40));
+        throw new ApiError('streaming not enabled for bot', 403, '/v2/users/USER_R/stream_messages', 304001, 'forbidden');
+      },
+      sendText: async (_reply, text) => {
+        plainTexts.push(text);
+        return { id: 'plain-race-ok' };
+      },
+      readReplyImpl: async (_origin, _token, _threadId, _runId, opts = {}) => {
+        const now = new Date().toISOString();
+        // Trigger frame 0 (which takes 40ms before failing)
+        opts.onUpdate?.({ id: 'item-race', text: '快', updatedAt: now });
+        // Immediately complete message while frame 0 is still in flight
+        await new Promise(resolve => setTimeout(resolve, 5));
+        await opts.onMessage?.({ id: 'item-race', text: '快速完成回复', updatedAt: now });
+        return {
+          body: '快速完成回复',
+          status: 'completed',
+          completedAt: now,
+          lastBodyAt: Date.now(),
+          backgroundTaskIds: [],
+        };
+      },
+    },
+  );
+
+  try {
+    await runtime.observeRun(
+      'key-race',
+      { scope: 'c2c', targetId: 'USER_R', msgId: 'MSG_R' },
+      'thread-r',
+      'run-race-1',
+      0,
+      true,
+    );
+    // Must only have attempted index=0 GENERATING, NEVER a doomed index=1 DONE without stream_msg_id
+    assert.equal(streamFrames.length, 1);
+    assert.equal(streamFrames[0].index, 0);
+    assert.equal(streamFrames[0].input_state, StreamInputState.GENERATING);
+    assert.deepEqual(plainTexts, ['快速完成回复']);
+  } finally {
     await runtime.close();
     await rm(dir, { recursive: true, force: true });
   }

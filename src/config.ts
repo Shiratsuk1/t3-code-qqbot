@@ -275,9 +275,22 @@ export function parseConfig(raw: RawPluginConfig, configPath: string): ResolvedP
 }
 
 export async function loadConfig(configPath: string): Promise<ResolvedPluginConfig> {
-  const rawText = await readFile(configPath, 'utf8');
+  const absPath = resolve(configPath);
+  let rawText: string;
+  try {
+    rawText = await readFile(absPath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      const friendly = new Error(
+        `Config file not found: ${absPath}. Run "t3-qqbot init" or pass "--config <path>".`,
+      ) as NodeJS.ErrnoException;
+      friendly.code = 'ENOENT';
+      throw friendly;
+    }
+    throw error;
+  }
   const parsed = JSON.parse(rawText.replace(/^\uFEFF/, '')) as RawPluginConfig;
-  return parseConfig(parsed, configPath);
+  return parseConfig(parsed, absPath);
 }
 
 export type ResolvedGatewayOnlyConfig = {

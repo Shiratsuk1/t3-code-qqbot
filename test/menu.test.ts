@@ -36,6 +36,12 @@ test('applyConfigSet updates typed fields, syncs default bridgeUrl, and rejects 
   const updatedAtt = applyConfigSet(updatedMute, 'attachments.maxInboundBytes', String(300 * 1024 * 1024));
   assert.equal(updatedAtt.attachments?.maxInboundBytes, 300 * 1024 * 1024);
 
+  // IPv6 loopback host formats bracketed [::1] in synced gateway.bridgeUrl
+  const ipv6Host = applyConfigSet(base, 'bridge.host', '::1');
+  assert.equal(ipv6Host.gateway?.bridgeUrl, 'http://[::1]:18773/events');
+  const ipv6Port = applyConfigSet(ipv6Host, 'bridge.port', '19002');
+  assert.equal(ipv6Port.gateway?.bridgeUrl, 'http://[::1]:19002/events');
+
   assert.throws(() => applyConfigSet(base, 'bridge.port', 'not-a-port'), /Invalid integer/);
   assert.throws(() => applyConfigSet(base, 'gateway.requireMentionInGroup', 'maybe'), /Invalid boolean/);
   assert.throws(() => applyConfigSet(base, 'unknown.key', '1'), /Unknown config key/);

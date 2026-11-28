@@ -9,12 +9,12 @@
 1. [环境前置要求](#1-环境前置要求)
 2. [在 QQ 开放平台创建机器人](#2-在-qq-开放平台创建机器人)
 3. [安装插件（Windows & Linux）](#3-安装插件windows--linux)
-4. [初始化配置与填写凭据](#4-初始化配置与填写凭据)
+4. [交互式安装向导、扫码绑定与配置菜单](#4-交互式安装向导扫码绑定与配置菜单)
 5. [获取你的 QQ `user_openid` / `group_openid`](#5-获取你的-qq-user_openid--group_openid)
 6. [绑定 T3 Code 工作区与会话](#6-绑定-t3-code-工作区与会话)
 7. [（可选）启用 `qqbot_send_media` 让 AI 回传图片/文件](#7-可选启用-qqbot_send_media-让-ai-回传图片文件)
 8. [体检与验收测试](#8-体检与验收测试)
-9. [配置后台常驻与开机自启](#9-配置后台常驻与开机自启)
+9. [一键配置后台自守护与开机自启（推荐）](#9-一键配置后台自守护与开机自启推荐)
 10. [进阶：Linux 网关 + Windows T3 双机分离部署](#10-进阶linux-网关--windows-t3-双机分离部署)
 11. [配置项与环境变量速查](#11-配置项与环境变量速查)
 12. [常见问题排查（FAQ）](#12-常见问题排查faq)
@@ -125,12 +125,13 @@ t3-qqbot init
 - 以后随时想改任何一项配置，运行 `t3-qqbot config` 即可再次打开完整交互式配置菜单：
 - `[1]` QQ Bot 凭据（`AppID` / `AppSecret` / 重新生成随机 `bridgeSecret`）
 - `[2]` T3 Code 连接（`t3.origin` / `t3.executable` / `t3.home`）
-- `[3]` 桥接与网关参数（端口 / 单条字数上限 / 群聊 `@` / 指令前缀）
+- `[3]` 桥接与网关参数（端口 / 单条字数上限 / 斜杠指令 / 私聊流式 / 群聊 `@` / 指令前缀）
 - `[4]` QQ 会话绑定管理（自动读取 T3 已注册项目列表按编号选择）
-- `[5]` 附件域名白名单
+- `[5]` 附件域名白名单（可选收紧项；默认放行全部公网 HTTPS 并启用反 SSRF 拦截）
 - `[6]` 一键安装与管理后台自守护服务
 - `[7]` 可选主会话侧边栏收纳（`autoSettleThread`）与补丁版静音线程 ID 导出
 - `[8]` 运行 6 步全链路体检（`doctor`）
+- `[9]` 查看完整配置摘要（敏感凭据自动脱敏）
 
 也可使用非交互命令快捷修改单项配置：
 ```bash
@@ -353,12 +354,19 @@ t3-qqbot service uninstall
 | `t3.home` | `$T3CODE_HOME` 或 `~/.t3` | 自定义 T3 Code 数据目录 |
 | `bridge.maxMessageChars` | `1600` | 单条 QQ 回复最大字符数（范围 `100`~`4000`，超出自动分段） |
 | `bridge.proactiveBackgroundReports` | `false` | 异步子任务超过 QQ 被动回复窗口时是否使用主动消息推送（需账号具备权限） |
-| `bridge.autoSettleThread` | `false` | 每轮回复结束后自动调用 `t3_thread_organize(settle)` 收起 T3 侧边栏活跃状态（官方 T3 直接支持；不屏蔽手机完成推送） |
+| `bridge.autoSettleThread` | `false` | 每轮回复结束后自动通过原生 WebSocket `thread.settle` 收起 T3 侧边栏活跃状态（官方 T3 直接支持；不屏蔽手机完成推送） |
 | `bridge.enableSlashCommands` | `true` | 是否启用 QQ 聊天内斜杠指令面板（`/help`、`/model`、`/think`、`/provider`、`/new`、`/threads`、`/use`、`/rewind`、`/stop`、`/update` 等） |
 | `bridge.enableStreaming` | `true` | 私聊（C2C）是否启用实时流式回复；设为 `false` 时跳过 `stream_messages` 接口，直接通过普通消息一次性送达（已自动清洗 `t3-thread://` 等非公网协议链接） |
 | `t3.muteMobileCompletionThreadId` | 省略 | 可选主会话 `threadId`，用于在配置菜单导出 `T3CODE_MUTE_MOBILE_COMPLETION_THREAD_ID`（需配合支持该环境变量的补丁/自编译 T3 服务端，官方原版暂未内置） |
 | `gateway.requireMentionInGroup` | `true` | 群聊是否要求 `@机器人` 才转发 |
 | `gateway.stripPrefix` | `""` | 可选指令前缀过滤（如设 `"/ai"` 则自动剥离消息开头的 `/ai`） |
+| `attachmentHosts` | `[]` | 可选自定义附件下载域名白名单（留空表示允许全部公网 HTTPS 域名并启用内置 DNS 反 SSRF 保护；支持精确域名或安全子域通配符如 `*.nt.qq.com`） |
+| `attachments.maxInboundBytes` | `209715200` (200 MiB) | 单个入站 QQ 附件最大下载字节数（范围 1 MiB ~ 2 GiB） |
+| `attachments.maxOutboundBytes` | 按类型上限 | 可选覆盖出站 `qqbot_send_media` 单件大小上限（默认按 QQ 官方限制：图 30 MiB / 语音 20 MiB / 视频与文件 100 MiB） |
+| `attachments.maxPerMessage` | `10` | 单条入站消息允许的最大附件数量（范围 `1` ~ `100`） |
+| `attachments.downloadIdleTimeoutMs` | `30000` | 入站附件单段流式读取空闲超时（毫秒，范围 `5000` ~ `300000`） |
+| `attachments.downloadTotalTimeoutMs` | `300000` | 入站附件总下载超时（毫秒，范围 `10000` ~ `1800000`） |
+| `attachments.uploadTimeoutMs` | `120000` | 附件流式上传至本地 T3 Code 超时（毫秒，范围 `5000` ~ `600000`） |
 | `bindings[].modelSelection` | 省略 | 自动新建线程时指定的默认模型，如 `{ "provider": "...", "model": "..." }` |
 
 ### 支持的环境变量
@@ -384,4 +392,4 @@ t3-qqbot service uninstall
 | 回复内容已经生成，但连发下一条卡顿几十秒 | 绑定的工作区目录下存在一个未提交任何 commit 的空 `.git` 目录，可能拖慢 T3 收尾检查点 | 初始化至少一次正常 commit，或移除不需要的空 `.git` 目录 |
 | 桥接中途意外崩溃，T3 已完成回复但 QQ 没收到 | 进程中断导致订阅断开，但运行记录已持久化 | 从 `state/bridge.log` 的 `T3 accepted <key> <threadId> <runId>`（或最新 `state/*.run.json` 内的 `runId` 字段）获取 `runId`，执行 `t3-qqbot recover <runId>` 补发（可在桥接在线时直接运行，不会重跑模型） |
 | 群聊里没有流式打字机效果 | QQ 官方 `stream_messages` 接口仅支持私聊（C2C） | 属腾讯平台限制；群聊会在正文完成后自动通过标准消息发出 |
-| 图片/文件下载报 `Unrecognized QQ attachment origin` | 腾讯附件 CDN 域名更新，不在默认白名单内 | 从日志记下实际域名，追加到 `config.json` 的 `attachmentHosts` 数组中重启即可 |
+| 图片/文件下载报 `Unrecognized QQ attachment origin` 或 `private/loopback` | 当前配置了自定义 `attachmentHosts` 白名单未覆盖该域名，或目标地址非标准 HTTPS / 解析到了内网回环保留 IP | 默认清空 `attachmentHosts: []` 即可放行全部公网 HTTPS 域名（保留反 SSRF 拦截）；如需企业白名单，将日志中的合法域名加入 `attachmentHosts` 后重启 |

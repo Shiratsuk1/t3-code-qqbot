@@ -23,7 +23,7 @@ import { runServiceCommand } from './service.ts';
 import { T3Cli } from './t3-cli.ts';
 import type { RawPluginConfig } from './types.ts';
 
-const BOOLEAN_FLAGS = new Set(['help', 'force', 'install-media-mcp', 'supervise', 'yes']);
+const BOOLEAN_FLAGS = new Set(['help', 'version', 'force', 'install-media-mcp', 'supervise', 'yes']);
 
 export function parseArgs(argv: string[]) {
   const positional: string[] = [];
@@ -32,6 +32,10 @@ export function parseArgs(argv: string[]) {
     const token = argv[i];
     if (token === '-h') {
       flags.set('help', true);
+      continue;
+    }
+    if (token === '-v') {
+      flags.set('version', true);
       continue;
     }
     if (token === '-y') {
@@ -94,12 +98,23 @@ function printHelp(): void {
 
 通用选项：
   --config <路径>   指定 config.json 路径（默认 ./config.json 或 $T3_QQBOT_CONFIG）
+  --version, -v     显示当前版本号
   --help, -h        显示本帮助信息
 `);
 }
 
+function getOptionalStringFlag(flags: Map<string, string | boolean>, name: string): string | undefined {
+  if (!flags.has(name)) return undefined;
+  const val = flags.get(name);
+  if (typeof val !== 'string' || !val.trim()) {
+    throw new Error(`选项 --${name} 需要提供参数值。运行 "t3-qqbot --help" 查看用法。`);
+  }
+  return val;
+}
+
 async function cmdInit(flags: Map<string, string | boolean>): Promise<void> {
-  const dir = resolve(typeof flags.get('dir') === 'string' ? String(flags.get('dir')) : process.cwd());
+  const dirFlag = getOptionalStringFlag(flags, 'dir');
+  const dir = resolve(dirFlag ?? process.cwd());
   await runInitWizard({
     dir,
     force: flags.get('force') === true,
@@ -399,9 +414,9 @@ async function installAntigravityMcp(
 }
 
 async function cmdBind(configPath: string, flags: Map<string, string | boolean>): Promise<void> {
-  const scope = typeof flags.get('scope') === 'string' ? String(flags.get('scope')).trim() : '';
-  const workspaceFlag = typeof flags.get('workspace') === 'string' ? String(flags.get('workspace')).trim() : '';
-  const threadId = typeof flags.get('thread') === 'string' ? String(flags.get('thread')).trim() : '';
+  const scope = (getOptionalStringFlag(flags, 'scope') ?? '').trim();
+  const workspaceFlag = (getOptionalStringFlag(flags, 'workspace') ?? '').trim();
+  const threadId = (getOptionalStringFlag(flags, 'thread') ?? '').trim();
   const installMediaMcp = flags.get('install-media-mcp') === true;
 
   if (!scope) {
@@ -639,16 +654,17 @@ async function runSibling(entry: 'bridge' | 'gateway', args: string[]): Promise<
 async function main(): Promise<void> {
   const { positional, flags } = parseArgs(process.argv.slice(2));
   const command = positional[0];
+  if (flags.get('version') === true) {
+    console.log(`t3-code-qqbot v${APP_VERSION}`);
+    return;
+  }
   if (!command || command === 'help' || flags.get('help') === true) {
     printHelp();
     return;
   }
 
-  const configPath = resolve(
-    typeof flags.get('config') === 'string'
-      ? String(flags.get('config'))
-      : process.env.T3_QQBOT_CONFIG || 'config.json',
-  );
+  const configFlag = getOptionalStringFlag(flags, 'config');
+  const configPath = resolve(configFlag ?? (process.env.T3_QQBOT_CONFIG || 'config.json'));
 
   if (command === 'init') {
     await cmdInit(flags);
@@ -673,6 +689,9 @@ async function main(): Promise<void> {
       await runConfigSet(configPath, key, value);
       return;
     }
+    if (sub !== undefined) {
+      throw new Error(`Unknown config subcommand "${sub}". Usage: t3-qqbot config [show|set <key> <value>] [--config <path>]`);
+    }
     await runConfigMenu({
       configPath,
       cliEntry: import.meta.filename,
@@ -681,7 +700,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'start') {
-    const logFile = typeof flags.get('log-file') === 'string' ? String(flags.get('log-file')) : undefined;
+    const logFile = getOptionalStringFlag(flags, 'log-file');
     await cmdStart(configPath, flags.get('supervise') === true, logFile);
     return;
   }
@@ -689,7 +708,7 @@ async function main(): Promise<void> {
     await runServiceCommand(positional[1], {
       cliEntry: import.meta.filename,
       configPath,
-      name: typeof flags.get('name') === 'string' ? String(flags.get('name')) : undefined,
+      name: getOptionalStringFlag(flags, 'name'),
     });
     return;
   }

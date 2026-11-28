@@ -547,3 +547,109 @@ test('native WS helpers create full-access threads, switch models, stop, and set
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
+
+test('readReply reconnects on abrupt WebSocket disconnect, resumes from cursor, and deduplicates completed items', async () => {
+  const server = createServer();
+  const wss = new WebSocketServer({ server });
+  const observedAfterSequences: (number | undefined)[] = [];
+  let connectionCount = 0;
+
+  wss.on('connection', socket => {
+    connectionCount++;
+    const connNum = connectionCount;
+    socket.on('message', raw => {
+      const msg = JSON.parse(raw.toString());
+      if (msg._tag === 'Request' && msg.tag === 'orchestration.subscribeThread') {
+        observedAfterSequences.push(msg.payload.afterSequence);
+        const now = new Date().toISOString();
+        if (connNum === 1) {
+          socket.send(
+            JSON.stringify({
+              _tag: 'Chunk',
+              requestId: msg.id,
+              values: [
+                {
+                  kind: 'event',
+                  sequence: 21,
+                  event: {
+                    type: 'turn-item.updated',
+                    payload: {
+                      id: 'item-r1',
+                      runId: 'run-rc',
+                      ordinal: 1,
+                      type: 'assistant_message',
+                      status: 'running',
+                      text: '上半段',
+                      updatedAt: now,
+                    },
+                  },
+                },
+              ],
+            }),
+          );
+          // Abruptly terminate socket mid-run
+          setTimeout(() => socket.terminate(), 15);
+        } else {
+          // On reconnect, send a snapshot overlapping item-r1 + completion + terminal run
+          socket.send(
+            JSON.stringify({
+              _tag: 'Chunk',
+              requestId: msg.id,
+              values: [
+                {
+                  kind: 'snapshot',
+                  snapshotSequence: 25,
+                  projection: {
+                    turnItems: [
+                      {
+                        id: 'item-r1',
+                        runId: 'run-rc',
+                        ordinal: 1,
+                        type: 'assistant_message',
+                        status: 'completed',
+                        text: '上半段 + 下半段',
+                        updatedAt: now,
+                      },
+                    ],
+                    runs: [
+                      {
+                        id: 'run-rc',
+                        status: 'completed',
+                        completedAt: now,
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+          );
+        }
+      }
+    });
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const origin = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const delivered: string[] = [];
+    const updates: string[] = [];
+    const reply = await readReply(origin, 'tok-rc', 'thread-rc', 'run-rc', {
+      afterSequence: 20,
+      onUpdate: item => updates.push(item.text),
+      onMessage: async item => {
+        delivered.push(item.text);
+      },
+    });
+    assert.deepEqual(observedAfterSequences, [20, 21]);
+    assert.deepEqual(updates, ['上半段']);
+    assert.deepEqual(delivered, ['上半段 + 下半段']);
+    assert.equal(reply.status, 'completed');
+    assert.equal(reply.body, '上半段 + 下半段');
+  } finally {
+    wss.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});

@@ -43,13 +43,13 @@ src/
   menu.ts             交互式 init 安装向导与 config 配置菜单
   qr-login.ts         终端扫码一键登录 QQ 开放平台绑定机器人
   config.ts           APP_VERSION、SELF_UPDATE_EXIT_CODE(75)、配置与凭据加载校验、路径比较
-  protocol.ts         摘要计算、MIME/文件头嗅探、入站附件落盘、出站安全路径校验
+  protocol.ts         摘要计算、MIME/文件头嗅探、HTTPS + DNS 反 SSRF 入站附件落盘、出站安全路径校验、出站非公网链接净化（sanitizeOutboundQQText）与结构化错误格式化（formatQQApiError）
   types.ts            全局 TypeScript 类型定义
 scripts/
   build.mjs           esbuild 构建 dist/*.mjs、语法检查与 --package 双平台离线归档（.zip / .tar.gz）
   verify-live.mjs     面向本机真实 T3 Code Server 的无 Mock 端到端契约实证脚本（npm run verify:live）
   install-windows-task.ps1 / start-windows.ps1 / t3-code-qqbot.service  手工部署脚本模板
-test/                 11 套原生 node:test 单元测试套件（当前 44 项用例）
+test/                 11 套原生 node:test 单元测试套件（当前 58 项用例）
 docs/                 完整中文文档（SETUP.md / ARCHITECTURE.md / OPERATIONS.md）
 ```
 

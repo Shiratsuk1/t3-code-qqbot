@@ -296,7 +296,7 @@ async function runWindowsServiceAction(
     return `
 $targets = @(${literals})
 $skipPids = @($PID, ${process.pid})
-Get-CimInstance Win32_Process -Filter "Name='wscript.exe' OR Name='node.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
+Get-CimInstance Win32_Process -Filter "Name='wscript.exe' OR Name='node.exe' OR Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
   Where-Object {
     if (-not $_.CommandLine -or ($skipPids -contains $_.ProcessId)) { return $false }
     foreach ($needle in $targets) {
@@ -419,7 +419,8 @@ if (-not $task) {
     const config = await loadConfig(options.configPath).catch(() => null);
     if (config) {
       const health = await probeBridgeHealth(config.bridge.host, config.bridge.port);
-      console.log(`Bridge health (http://${config.bridge.host}:${config.bridge.port}/health): ${health}`);
+      const displayHost = config.bridge.host === '::1' ? '[::1]' : config.bridge.host;
+      console.log(`Bridge health (http://${displayHost}:${config.bridge.port}/health): ${health}`);
       console.log(`Logs: ${join(config.stateDir, 'service.log')}`);
     }
   }
@@ -486,7 +487,8 @@ async function runLinuxServiceAction(
     const config = await loadConfig(options.configPath).catch(() => null);
     if (config) {
       const health = await probeBridgeHealth(config.bridge.host, config.bridge.port);
-      console.log(`Bridge health (http://${config.bridge.host}:${config.bridge.port}/health): ${health}`);
+      const displayHost = config.bridge.host === '::1' ? '[::1]' : config.bridge.host;
+      console.log(`Bridge health (http://${displayHost}:${config.bridge.port}/health): ${health}`);
     }
   }
 }

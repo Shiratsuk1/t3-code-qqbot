@@ -65,6 +65,10 @@ $vbsContent = @(
 
 $utf16LeBom = New-Object System.Text.UnicodeEncoding($false, $true)
 [System.IO.File]::WriteAllText($launcherPath, $vbsContent, $utf16LeBom)
+$legacyPs1Path = Join-Path $stateDir 'run-service.ps1'
+if (Test-Path -LiteralPath $legacyPs1Path) {
+    Remove-Item -LiteralPath $legacyPs1Path -Force -ErrorAction SilentlyContinue
+}
 
 # Use GUI-subsystem wscript.exe instead of CUI powershell.exe so Windows 10/11 (including Windows Terminal) never spawns a visible window.
 $wscriptExe = Join-Path $env:WINDIR 'System32\wscript.exe'

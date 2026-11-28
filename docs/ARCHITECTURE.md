@@ -51,14 +51,14 @@ flowchart TB
 | 投递对话消息 | `message.dispatch` | 支持原生 `attachments` 列表，不拼接额外提示前缀 |
 | 实时流订阅 | `orchestration.subscribeThread` | 监听增量文本流与运行终态，排除前台已完结子代理的后台任务误报 |
 | 原地撤回（`/rewind`） | `checkpoint.rollback` | 默认仅撤回对话不改文件，加 `--files` 还原工作树；兼容第 0 轮回退时 run 被裁剪导致 `lastRunOrdinal` 归 `null` 的完成判定 |
-| 切换模型 / 思考强度 | `setThreadModelSelection` | 结合 `orchestrator_capabilities`（含 `search` 兜底）解析简写、编号与跨 Provider 切换 |
-| 创建新会话（`/new`） | `createNativeThread` | 默认 `runtimeMode: 'full-access'`、`interactionMode: 'default'`，自动继承模型配置 |
-| 中断任务（`/stop` / `/cancel`） | `stopNativeThread` | 立即终止当前运行轮次，支持级联取消委派子任务 |
-| 侧边栏自动收纳 | `settleNativeThread` | `bridge.autoSettleThread: true` 时在每轮完成后自动收起侧边栏活跃态 |
+| 切换模型 / 思考强度 | `thread.model-selection.set`（`setThreadModelSelection`） | 结合 `orchestrator_capabilities`（含 `search` 兜底）解析简写、编号与跨 Provider 切换 |
+| 创建新会话（`/new`） | `thread.create`（`createNativeThread`） | 默认 `runtimeMode: 'full-access'`、`interactionMode: 'default'`，自动继承模型配置 |
+| 中断任务（`/stop` / `/cancel`） | `thread.stop`（`stopNativeThread`） | 立即终止当前运行轮次，支持级联取消委派子任务 |
+| 侧边栏自动收纳 | `thread.settle`（`settleNativeThread`） | `bridge.autoSettleThread: true` 时在每轮完成后自动收起侧边栏活跃态 |
 
 ---
 
-## 3. 入站流式回包与「正在输入」保活（`src/bridge.ts`）
+## 3. 入站流式回包、出站链接净化与「正在输入」保活（`src/bridge.ts` + `src/protocol.ts`）
 
 ```mermaid
 sequenceDiagram
@@ -67,18 +67,22 @@ sequenceDiagram
     participant T3 as T3 Code WS
 
     QQ->>BR: 文本/图片/语音/文件消息
-    BR->>BR: 写入 .received 去重锁 + 下载校验附件
+    BR->>BR: 写入 .received 去重锁 + HTTPS/DNS 反 SSRF 下载校验附件
     BR->>T3: 上传原生附件 + message.dispatch
     par 打字状态保活
       BR->>QQ: 发送「对方正在输入…」(60s 窗口，每 50s 自动续期)
-    and 流式回传
+    and 流式回传与链接净化
       T3-->>BR: 增量输出 delta
+      BR->>BR: sanitizeOutboundQQText 清洗非公网协议链接
       BR->>QQ: StreamSession 实时流式帧（首帧失败自动降级普通消息）
     end
     T3-->>BR: run completed
-    BR->>QQ: 发送尾帧 DONE + 停止保活定时器
+    BR->>QQ: 发送尾帧 DONE（已建泡失败则剥离链接原地收口）+ 停止保活定时器
     BR->>BR: 标记 .delivered（可选 settleNativeThread）
 ```
+
+- **出站链接净化（`sanitizeOutboundQQText`）**：在流式帧、普通消息及后台汇报切片前，自动将 `t3-thread://`、`file://`、`conversation://`、`vscode://`、`mailto:`、`javascript:` 等非 `http(s)` 内部协议 Markdown 链接、尖括号自动链接与裸 URI 转为纯文本 `「标题」` / `「内部链接」`，同时完整保护围栏代码块、行内代码与正常 `http(s)://` 链接（含查询参数中携带的 URI）。
+- **流式开关与诊断**：通过 `bridge.enableStreaming`（默认 `true`）控制是否启用私聊流式；所有流式与回包异常均通过 `formatQQApiError` 输出结构化 `httpStatus` / `bizCode` / `bizMessage` 并对重复活泡告警去重。
 
 ---
 

@@ -464,3 +464,219 @@ test('formatQQApiError extracts structured ApiError and generic error fields cle
   assert.equal(formatQQApiError(null), 'unknown error');
   assert.equal(formatQQApiError('plain failure'), 'plain failure');
 });
+
+test('isBlockedIpAddress blocks expanded IPv6, IPv4-mapped/translated/NAT64/6to4/Teredo, zone IDs, and malformed IPs while allowing public & Fake-IP', () => {
+  const blocked = [
+    // IPv4 private / loopback / link-local / CGNAT / IETF / multicast / reserved
+    '0.0.0.0',
+    '10.255.0.1',
+    '127.0.0.1',
+    '127.1.2.3',
+    '169.254.169.254',
+    '172.16.0.1',
+    '172.31.255.254',
+    '192.0.0.1',
+    '192.168.1.1',
+    '100.64.0.1',
+    '100.127.255.254',
+    '224.0.0.1',
+    '240.0.0.1',
+    '255.255.255.255',
+    // IPv6 loopback / unspecified (canonical, expanded, leading zeros, bracketed, zone-id)
+    '::',
+    '::1',
+    '0:0:0:0:0:0:0:1',
+    '0000:0000:0000:0000:0000:0000:0000:0001',
+    '::0001',
+    '[::1]',
+    '::1%lo0',
+    // IPv4-mapped IPv6 (dotted, hex, expanded, zone-id, bracketed)
+    '::ffff:127.0.0.1',
+    '::ffff:7f00:1',
+    '0:0:0:0:0:ffff:127.0.0.1',
+    '0000:0000:0000:0000:0000:ffff:a9fe:a9fe',
+    '::ffff:127.0.0.1%eth0',
+    '[::ffff:10.0.0.1]',
+    '::ffff:192.168.1.10',
+    '::ffff:100.64.0.1',
+    // IPv4-translated & deprecated IPv4-compatible IPv6
+    '::ffff:0:10.0.0.1',
+    '::127.0.0.1',
+    '::10.0.0.1',
+    // NAT64 (64:ff9b::/96 & 64:ff9b:1::/48)
+    '64:ff9b::127.0.0.1',
+    '64:ff9b::169.254.169.254',
+    '64:ff9b:1::183.3.226.35',
+    // 6to4 (2002::/16) embedding private/loopback IPv4
+    '2002:7f00:0001::1',
+    '2002:c0a8:0101::1',
+    '2002:a9fe:a9fe::1',
+    // Teredo (2001:0000::/32) embedding obfuscated 127.0.0.1 (0x7f00 ^ 0xffff = 0x80ff, 0x0001 ^ 0xffff = 0xfffe)
+    '2001:0000:4136:e378:8000:63bf:80ff:fffe',
+    // ULA, link-local, site-local, multicast, discard
+    'fc00::1',
+    'fd12:3456:789a::1',
+    'fe80::1',
+    'fe80::1%eth0',
+    'febf::1',
+    'fec0::1',
+    'ff02::1',
+    '100::1',
+    // Malformed / unparseable -> fail closed
+    '',
+    'not-an-ip',
+    '999.1.1.1',
+    '1::2::3',
+    '::ffff:999.0.0.1',
+  ];
+  for (const addr of blocked) {
+    assert.equal(isBlockedIpAddress(addr), true, `Expected IP "${addr}" to be blocked`);
+  }
+
+  const allowed = [
+    '183.3.226.35',
+    '1.1.1.1',
+    '8.8.8.8',
+    '198.18.0.5', // Clash/Mihomo TUN Fake-IP
+    '198.19.255.254',
+    '::ffff:183.3.226.35',
+    '::ffff:198.18.0.5',
+    '64:ff9b::183.3.226.35',
+    '2606:4700:4700::1111',
+    '240e:ff:e020:966::1',
+  ];
+  for (const addr of allowed) {
+    assert.equal(isBlockedIpAddress(addr), false, `Expected public/Fake-IP "${addr}" to be allowed`);
+  }
+});
+
+test('saveAttachment SSRF guard blocks trailing-dot local hosts, ports, userinfo, DNS errors, empty DNS, and evil redirects', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-ssrf-'));
+  try {
+    // Trailing-dot FQDN bypass attempts, non-default port, and URL userinfo
+    for (const badUrl of [
+      'https://localhost./secret.png',
+      'https://sub.localhost./secret.png',
+      'https://printer.local./secret.png',
+      'https://metadata.internal./secret.png',
+      'https://cdn.example.com:8443/file.png',
+      'https://user:pass@cdn.example.com/file.png',
+      'https://[::1]/secret.png',
+    ]) {
+      await assert.rejects(
+        () => saveAttachment({ url: badUrl }, dir, 0, []),
+        err => err instanceof AttachmentError && err.code === 'HOST_NOT_ALLOWED',
+        `Expected ${badUrl} to be rejected`,
+      );
+    }
+
+    // DNS lookup failure must fail closed and NEVER call fetchImpl
+    let fetchCalled = false;
+    await assert.rejects(
+      () =>
+        saveAttachment({ url: 'https://nxdomain.example.com/a.png', filename: 'a.png' }, dir, 1, [], {
+          fetchImpl: async () => {
+            fetchCalled = true;
+            return new Response('should-not-fetch', { status: 200 });
+          },
+          lookupImpl: async () => {
+            throw Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' });
+          },
+        }),
+      err => err instanceof AttachmentError && err.code === 'DNS_FAILED' && err.details.host === 'nxdomain.example.com',
+    );
+    assert.equal(fetchCalled, false, 'fetchImpl must not be called when DNS lookup fails');
+
+    // Empty DNS answer must also fail closed
+    await assert.rejects(
+      () =>
+        saveAttachment({ url: 'https://empty-dns.example.com/a.png' }, dir, 2, [], {
+          fetchImpl: async () => {
+            fetchCalled = true;
+            return new Response('should-not-fetch', { status: 200 });
+          },
+          lookupImpl: async () => [],
+        }),
+      err => err instanceof AttachmentError && err.code === 'DNS_FAILED',
+    );
+    assert.equal(fetchCalled, false, 'fetchImpl must not be called when DNS returns 0 records');
+
+    // Redirect hop 1 resolving to expanded IPv4-mapped IPv6 loopback must be blocked before hop 2 fetch
+    let hop2Fetched = false;
+    await assert.rejects(
+      () =>
+        saveAttachment({ url: 'https://pub.example.com/start' }, dir, 3, [], {
+          fetchImpl: async input => {
+            const target = String(input);
+            if (target === 'https://pub.example.com/start') {
+              return new Response(null, { status: 302, headers: { location: 'https://rebind-hop.example.com/final' } });
+            }
+            hop2Fetched = true;
+            return new Response('secret', { status: 200 });
+          },
+          lookupImpl: async host =>
+            host === 'pub.example.com'
+              ? [{ address: '183.3.226.35' }]
+              : [{ address: '0:0:0:0:0:ffff:127.0.0.1' }],
+        }),
+      err => err instanceof AttachmentError && err.code === 'HOST_NOT_ALLOWED' && /private\/loopback/.test(err.message),
+    );
+    assert.equal(hop2Fetched, false, 'redirect hop resolving to private IP must be blocked before fetch');
+
+    // Excessive redirect hops (>2) rejected with REDIRECT_REJECTED
+    await assert.rejects(
+      () =>
+        saveAttachment({ url: 'https://hop0.example.com/a' }, dir, 4, [], {
+          fetchImpl: async input => {
+            const url = new URL(String(input));
+            const nextHop = Number(url.hostname.match(/\d+/)?.[0] ?? 0) + 1;
+            return new Response(null, { status: 302, headers: { location: `https://hop${nextHop}.example.com/a` } });
+          },
+          lookupImpl: async () => [{ address: '183.3.226.35' }],
+        }),
+      err => err instanceof AttachmentError && err.code === 'REDIRECT_REJECTED',
+    );
+
+    // Malformed redirect Location header produces structured REDIRECT_REJECTED
+    await assert.rejects(
+      () =>
+        saveAttachment({ url: 'https://pub.example.com/bad-loc' }, dir, 5, [], {
+          fetchImpl: async () => new Response(null, { status: 302, headers: { location: 'http://[::1' } }),
+          lookupImpl: async () => [{ address: '183.3.226.35' }],
+        }),
+      err => err instanceof AttachmentError && err.code === 'REDIRECT_REJECTED',
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('sanitizeOutboundQQText handles IPv6/port bare URIs, spaces in non-public scheme links, non-slash autolinks, and https query URIs', () => {
+  // IPv6 host + port in bare internal URIs
+  assert.equal(
+    sanitizeOutboundQQText('节点 t3-thread://[::1]:3773/v2/abc 与 ssh://[2001:db8::1]:2222/repo。'),
+    '节点 「内部链接」 与 「内部链接」。',
+  );
+  // Spaces inside non-public scheme:// Markdown link destinations (e.g. vscode:// on Windows paths)
+  assert.equal(
+    sanitizeOutboundQQText('打开 [源码](vscode://file/C:/Program Files/My App/index.ts:12) 查看。'),
+    '打开 「源码」 查看。',
+  );
+  // Non-slash autolinks sanitized while XML/TS generics remain intact
+  assert.equal(
+    sanitizeOutboundQQText('联系 <mailto:ops@example.com> 或 <javascript:alert(1)>，保留 <svg:rect> 与 Map<string, number>。'),
+    '联系 「内部链接」 或 「内部链接」，保留 <svg:rect> 与 Map<string, number>。',
+  );
+  // Public https:// URLs with embedded internal protocol query params must NOT be partially mangled
+  const queryUrl = '查看 https://example.com/open?target=vscode://file/C:/a.ts&next=file:///tmp/x。';
+  assert.equal(sanitizeOutboundQQText(queryUrl), queryUrl);
+  // Streaming incomplete autolink and non-public link with spaces
+  assert.equal(
+    sanitizeOutboundQQText('链接 <t3-thread://v2/abc', { streaming: true }),
+    '链接 「内部链接」',
+  );
+  assert.equal(
+    sanitizeOutboundQQText('正在打开 [应用](vscode://file/C:/Program Files/demo', { streaming: true }),
+    '正在打开 「应用」',
+  );
+});

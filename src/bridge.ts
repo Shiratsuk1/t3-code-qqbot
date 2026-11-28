@@ -143,6 +143,10 @@ export function formatUserFacingBridgeError(
         }
         return `附件来源域名「${host}」被当前自定义白名单或 HTTPS 策略拒绝，请检查 config.json 中的 attachmentHosts（留空即可放行全部公网 HTTPS 域名）。`;
       }
+      case 'DNS_FAILED': {
+        const host = error.details.host || '未知域名';
+        return `无法解析 QQ 附件${nameLabel}来源域名「${host}」，请检查网络连接或稍后重试。`;
+      }
       case 'DOWNLOAD_TIMEOUT': {
         const sec = error.details.timeoutMs ? `${Math.round(error.details.timeoutMs / 1000)} 秒` : '预期时间';
         return `下载 QQ 附件${nameLabel}超时（超过 ${sec}），请检查网络后重新发送。`;
@@ -196,6 +200,7 @@ type StreamSessionInternal = {
   index: number;
   msgSeq: number | null;
   eventId: string;
+  flushPromise?: Promise<unknown> | null;
 };
 
 class ReplyStreamApi extends MessageApi {
@@ -429,7 +434,11 @@ export async function createBridgeRuntime(
     })();
 
     threadLocks.set(binding.scopeHash, promise);
-    void promise.catch(() => threadLocks.delete(binding.scopeHash));
+    void promise.finally(() => {
+      if (threadLocks.get(binding.scopeHash) === promise) {
+        threadLocks.delete(binding.scopeHash);
+      }
+    });
     return promise;
   }
 
@@ -668,64 +677,71 @@ export async function createBridgeRuntime(
         const content = chars.slice(offset, offset + maxChars).join('');
         let sent: { id?: string } | undefined;
         if (offset === 0 && stream && !stream.failedBeforeLive) {
-          stream.finishing = true;
-          try {
-            if (stream.lastQueued !== content) {
-              stream.lastQueued = content;
-              // Set pendingText without triggering an unnecessary duplicate GENERATING frame when possible
-              (stream.session as unknown as StreamSessionInternal).pendingText = content;
-            }
-            sent = await stream.session.complete();
-          } catch (error) {
-            console.warn('QQ stream completion failed', key, runId, formatQQApiError(error));
-            if (stream.api.hasLiveBubble) {
-              const strippedContent = sanitizeOutboundQQText(content, { stripAllMarkdownLinks: true });
-              if (strippedContent && strippedContent !== content) {
-                const internal = stream.session as unknown as StreamSessionInternal;
-                const streamMsgId = internal.streamMsgId ?? stream.api.streamMsgId;
-                const msgSeq = internal.msgSeq ?? stream.api.lastMsgSeq;
-                if (streamMsgId && msgSeq !== null && msgSeq !== undefined) {
-                  try {
-                    const recoveryIndex =
-                      typeof internal.index === 'number'
-                        ? internal.index++
-                        : (stream.api.lastIndex ?? 0) + 1;
-                    const recovered = await stream.api.sendC2CStreamMessage(
-                      { appId: credentials.appId, clientSecret: credentials.appSecret },
-                      reply.targetId,
-                      {
-                        input_mode: StreamInputMode.REPLACE,
-                        input_state: StreamInputState.DONE,
-                        content_type: StreamContentType.MARKDOWN,
-                        content_raw: strippedContent,
-                        event_id: internal.eventId ?? reply.msgId,
-                        msg_id: reply.msgId,
-                        msg_seq: msgSeq,
-                        index: recoveryIndex,
-                        stream_msg_id: streamMsgId,
-                      },
-                    );
-                    if (recovered?.id) {
-                      sent = recovered;
-                      console.info(
-                        'QQ stream recovery DONE frame succeeded with stripped Markdown links',
+          const internal = stream.session as unknown as StreamSessionInternal;
+          // If the initial frame (index=0) is still in flight, wait for it while `finishing` is false
+          // so an initial-frame failure marks `failedBeforeLive` cleanly instead of firing a doomed index=1 DONE frame.
+          if (!stream.api.hasLiveBubble && internal.flushPromise) {
+            await internal.flushPromise.catch(() => {});
+          }
+          if (!stream.failedBeforeLive) {
+            stream.finishing = true;
+            try {
+              if (stream.lastQueued !== content) {
+                stream.lastQueued = content;
+                // Set pendingText without triggering an unnecessary duplicate GENERATING frame when possible
+                internal.pendingText = content;
+              }
+              sent = await stream.session.complete();
+            } catch (error) {
+              console.warn('QQ stream completion failed', key, runId, formatQQApiError(error));
+              if (stream.api.hasLiveBubble) {
+                const strippedContent = sanitizeOutboundQQText(content, { stripAllMarkdownLinks: true });
+                if (strippedContent && strippedContent !== content) {
+                  const streamMsgId = internal.streamMsgId ?? stream.api.streamMsgId;
+                  const msgSeq = internal.msgSeq ?? stream.api.lastMsgSeq;
+                  if (streamMsgId && msgSeq !== null && msgSeq !== undefined) {
+                    try {
+                      const recoveryIndex =
+                        typeof internal.index === 'number'
+                          ? internal.index++
+                          : (stream.api.lastIndex ?? 0) + 1;
+                      const recovered = await stream.api.sendC2CStreamMessage(
+                        { appId: credentials.appId, clientSecret: credentials.appSecret },
+                        reply.targetId,
+                        {
+                          input_mode: StreamInputMode.REPLACE,
+                          input_state: StreamInputState.DONE,
+                          content_type: StreamContentType.MARKDOWN,
+                          content_raw: strippedContent,
+                          event_id: internal.eventId ?? reply.msgId,
+                          msg_id: reply.msgId,
+                          msg_seq: msgSeq,
+                          index: recoveryIndex,
+                          stream_msg_id: streamMsgId,
+                        },
+                      );
+                      if (recovered?.id) {
+                        sent = recovered;
+                        console.info(
+                          'QQ stream recovery DONE frame succeeded with stripped Markdown links',
+                          key,
+                          runId,
+                        );
+                      }
+                    } catch (recoveryError) {
+                      console.warn(
+                        'QQ stream recovery DONE frame failed, falling back to normal text',
                         key,
                         runId,
+                        formatQQApiError(recoveryError),
                       );
                     }
-                  } catch (recoveryError) {
-                    console.warn(
-                      'QQ stream recovery DONE frame failed, falling back to normal text',
-                      key,
-                      runId,
-                      formatQQApiError(recoveryError),
-                    );
                   }
                 }
               }
-            }
-            if (!sent?.id) {
-              console.info('QQ stream completion failed, falling back to normal text', key, runId);
+              if (!sent?.id) {
+                console.info('QQ stream completion failed, falling back to normal text', key, runId);
+              }
             }
           }
         }
@@ -1217,11 +1233,22 @@ export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Prom
   if (argv[1] === '--recover') {
     const runId = argv[2];
     if (!runId) throw new Error('Recovery requires an existing T3 run ID: --recover <runId>');
+    const recordPath = join(config.stateDir, digest(runId) + '.run.json');
+    let rawRecord: string;
+    try {
+      rawRecord = await readFile(recordPath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new Error(
+          `未找到 runId "${runId}" 对应的持久化运行记录（${recordPath}）。请从 state/bridge.log 的 "T3 accepted" 日志或 state/*.run.json 中确认正确的 runId。`,
+        );
+      }
+      throw error;
+    }
+    const record = JSON.parse(rawRecord) as PersistedRunRecord;
+    if (record.runId !== runId) throw new Error('Recovery runId mismatch');
     const runtime = await createBridgeRuntime(config, credentials, { listen: false });
     try {
-      const recordPath = join(config.stateDir, digest(runId) + '.run.json');
-      const record = JSON.parse(await readFile(recordPath, 'utf8')) as PersistedRunRecord;
-      if (record.runId !== runId) throw new Error('Recovery runId mismatch');
       await runtime.observeRun(record.key, record.reply, record.thread, record.runId, record.sequence, false);
       console.info('Recovery completed for run', runId);
     } finally {
@@ -1240,8 +1267,9 @@ export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Prom
   });
   const address = runtime.server?.address();
   const port = typeof address === 'object' && address ? address.port : config.bridge.port;
+  const displayHost = config.bridge.host === '::1' ? '[::1]' : config.bridge.host;
   console.info(
-    `T3 QQBot bridge listening on http://${config.bridge.host}:${port} (${config.bindings.length} binding(s))`,
+    `T3 QQBot bridge listening on http://${displayHost}:${port} (${config.bindings.length} binding(s))`,
   );
 
   if (process.platform === 'win32') {

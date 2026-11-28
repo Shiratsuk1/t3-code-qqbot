@@ -88,17 +88,28 @@ export function applyConfigSet(raw: RawPluginConfig, key: string, value: string)
     case 't3.muteMobileCompletionThreadId':
       next.t3.muteMobileCompletionThreadId = value.trim() || undefined;
       break;
-    case 'bridge.host':
-      next.bridge.host = value.trim();
+    case 'bridge.host': {
+      const oldHost = next.bridge.host ?? '127.0.0.1';
+      const newHost = value.trim();
+      const port = next.bridge.port ?? 18773;
+      const fmtHost = (h: string) => (h === '::1' ? '[::1]' : h);
+      const oldDefault = `http://${fmtHost(oldHost)}:${port}/events`;
+      next.bridge.host = newHost;
+      if (!next.gateway.bridgeUrl || next.gateway.bridgeUrl === oldDefault) {
+        next.gateway.bridgeUrl = `http://${fmtHost(newHost)}:${port}/events`;
+      }
       break;
+    }
     case 'bridge.port': {
       const oldPort = next.bridge.port ?? 18773;
       const newPort = parseIntStrict(value, 'bridge.port');
       next.bridge.port = newPort;
+      const rawHost = next.bridge.host ?? '127.0.0.1';
+      const fmtHost = rawHost === '::1' ? '[::1]' : rawHost;
       // Keep default gateway.bridgeUrl in sync if it pointed to the old default port
-      const oldDefault = `http://${next.bridge.host ?? '127.0.0.1'}:${oldPort}/events`;
+      const oldDefault = `http://${fmtHost}:${oldPort}/events`;
       if (!next.gateway.bridgeUrl || next.gateway.bridgeUrl === oldDefault) {
-        next.gateway.bridgeUrl = `http://${next.bridge.host ?? '127.0.0.1'}:${newPort}/events`;
+        next.gateway.bridgeUrl = `http://${fmtHost}:${newPort}/events`;
       }
       break;
     }
@@ -572,7 +583,7 @@ export async function runConfigMenu(options: {
       console.log(`  配置文件:   ${absPath}`);
       console.log(`  QQ 凭据:    ${credsReady ? '已配置' : '待填写'} (AppID: ${maskSecret(creds.appId)})`);
       console.log(`  T3 服务:    ${raw.t3?.origin ?? 'http://127.0.0.1:3773'} (CLI: ${raw.t3?.executable || 'auto'})`);
-      console.log(`  桥接端口:   ${raw.bridge?.host ?? '127.0.0.1'}:${raw.bridge?.port ?? 18773} (单段上限: ${raw.bridge?.maxMessageChars ?? 1600} 字)`);
+      console.log(`  桥接端口:   ${raw.bridge?.host ?? '127.0.0.1'}:${raw.bridge?.port ?? 18773} (单段上限: ${raw.bridge?.maxMessageChars ?? 1600} 字 · 私聊流式: ${raw.bridge?.enableStreaming === false ? '关闭' : '开启'})`);
       console.log(`  会话绑定:   ${(raw.bindings ?? []).length} 条`);
       console.log(`  侧边栏收纳: ${raw.bridge?.autoSettleThread ? '开启 (autoSettleThread)' : '关闭'} | 静音线程ID: ${raw.t3?.muteMobileCompletionThreadId || '(未设置)'}`);
       console.log('--------------------------------------------------');
@@ -651,6 +662,10 @@ export async function runConfigMenu(options: {
             '启用 QQ 聊天内斜杠指令面板 (true/false)',
             String(raw.bridge?.enableSlashCommands ?? true),
           );
+          const streamingEnabled = await ask(
+            '私聊启用实时流式输出 (true/false)',
+            String(raw.bridge?.enableStreaming ?? true),
+          );
           const proactive = await ask(
             '后台子任务允许主动推送 (true/false)',
             String(raw.bridge?.proactiveBackgroundReports ?? false),
@@ -663,14 +678,17 @@ export async function runConfigMenu(options: {
             '可选剥离指令前缀 (如 /ai，填 - 清除)',
             raw.gateway?.stripPrefix || '(无)',
           );
+          const currentHost = raw.bridge?.host ?? '127.0.0.1';
+          const displayHost = currentHost === '::1' ? '[::1]' : currentHost;
           const bridgeUrl = await ask(
             '网关转发目标地址 (gateway.bridgeUrl)',
-            raw.gateway?.bridgeUrl || `http://${raw.bridge?.host ?? '127.0.0.1'}:${port || raw.bridge?.port || 18773}/events`,
+            raw.gateway?.bridgeUrl || `http://${displayHost}:${port || raw.bridge?.port || 18773}/events`,
           );
           let next = raw;
           if (port) next = applyConfigSet(next, 'bridge.port', port);
           if (maxChars) next = applyConfigSet(next, 'bridge.maxMessageChars', maxChars);
           if (slashEnabled) next = applyConfigSet(next, 'bridge.enableSlashCommands', slashEnabled);
+          if (streamingEnabled) next = applyConfigSet(next, 'bridge.enableStreaming', streamingEnabled);
           if (proactive) next = applyConfigSet(next, 'bridge.proactiveBackgroundReports', proactive);
           if (mention) next = applyConfigSet(next, 'gateway.requireMentionInGroup', mention);
           if (stripPrefix === '-') next = applyConfigSet(next, 'gateway.stripPrefix', '');

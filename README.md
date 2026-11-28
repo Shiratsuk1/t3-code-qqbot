@@ -16,7 +16,7 @@
 - **双平台原生兼容**：支持 Windows 10/11（自动解析 `%USERPROFILE%\.t3\bin\t3.cmd` Electron 包装与独立 `t3.exe`）与 Linux（自动探测 `~/.t3/bin/t3`、`~/.local/bin/t3` 及 `PATH`）。
 - **终端扫码一键接入**：内置 `@tencent-connect/qqbot-connector`，`t3-qqbot init` / `t3-qqbot login` 支持手机 QQ 扫码直接拿到 `AppID`、`AppSecret` 和 `user_openid`，免去手抄密钥。
 - **QQ 聊天内全套斜杠指令面板**：手机端直接发 `/model`（支持 `4n`/`4c`/`4a`/`4h`/`3.8f`/`sonnet`/`opus`/`sol` 等超短简写与跨 Provider 切换）、`/think`、`/provider`、`/new`、`/threads`、`/use`、`/rewind`（`/undo`/`/撤回`）、`/compact`、`/status`、`/tasks`、`/cancel`（`/stop`）、`/update`、`/help`。
-- **原生 T3 协议链路**：直接通过 T3 原生 WebSocket（`message.dispatch` + `orchestration.subscribeThread`）投递与订阅回复，不向聊天正文拼接任何多余标记；私聊收到消息即显示 QQ 左上角**「对方正在输入…」**并每 50 秒自动续期保活，配合 `StreamSession` 实时流式输出，首帧失败自动降级普通消息。
+- **原生 T3 协议链路**：直接通过 T3 原生 WebSocket（`message.dispatch` + `orchestration.subscribeThread`）投递与订阅回复，不向聊天正文拼接任何多余标记；私聊收到消息即显示 QQ 左上角**「对方正在输入…」**并每 50 秒自动续期保活，配合 `StreamSession` 实时流式输出（自动清洗 `t3-thread://` / `file://` 等非公网内部协议链接，支持 `bridge.enableStreaming` 开关控制，首帧失败自动降级普通消息，已建泡终帧失败优先剥离链接原地收口）。
 - **双向富媒体与附件**：
   - 入站：支持 QQ 图片、语音、视频、Word/Office 文档与普通文件自动流式下载落盘（强制 HTTPS + 反 SSRF 私网/回环/元数据 IP 拦截，默认不再硬卡易变的 CDN 域名白名单，亦支持在 `attachmentHosts` 按需收紧；全媒体魔数嗅探 + 默认单件 200 MiB / 单消息 10 件，可在 `config.json` 的 `attachments` 自定义）；单图 `≤ 10 MiB` 走 T3 原生图片附件，普通文件/视频/大图 `≤ 50 MiB` 走 T3 原生流式上传，超过 T3 单件 50 MiB 上限的大文件自动保留在 `<workspace>/attachments/` 并以本地绝对路径交付给 AI 代理直接处理。
   - 出站：通过独立 MCP 工具 `qqbot_send_media`（`dist/publish.mjs`）从绑定工作区内安全回传图片/视频(`.mp4`)/语音(`.silk`)/文件至当前 QQ 对话（匹配 QQ 官方 SDK 分片上传上限：图 30 MiB / 语音 20 MiB / 视频与文件 100 MiB），严格拦截路径穿越与 Windows UNC 外联。
@@ -98,8 +98,8 @@ node dist/cli.mjs init
 | `t3-qqbot init [--dir <dir>] [--force] [--yes]` | 交互式安装向导（扫码/手动填凭据、可选项、绑定与一键开机自启动；`--yes` 静默生成默认配置） |
 | `t3-qqbot login [--config <path>]` | 终端扫码一键绑定 QQ 机器人（自动保存 `AppID`/`AppSecret` 并输出 `c2c:<user_openid>`） |
 | `t3-qqbot config [show\|set <key> <val>] [--config <path>]` | 打开交互式配置菜单（凭据/T3/桥接/绑定/白名单/静音与收纳/守护服务/体检），或非交互读写单项配置 |
-| `t3-qqbot start [--config <path>] [--supervise]` | 单机模式：自动依次启动 `bridge` 与 `gateway`（`--supervise` 崩溃自动指数退避重启） |
-| `t3-qqbot service <install\|status\|start\|stop\|restart\|uninstall>` | 一键注册与管理本机后台自守护（Windows 无黑框计划任务 / Linux `systemd --user`） |
+| `t3-qqbot start [--config <path>] [--supervise] [--log-file <path>]` | 单机模式：自动依次启动 `bridge` 与 `gateway`（`--supervise` 崩溃自动指数退避重启，`--log-file` 带时间戳落盘日志） |
+| `t3-qqbot service <install\|status\|start\|stop\|restart\|uninstall> [--config <path>] [--name <name>]` | 一键注册与管理本机后台自守护（Windows 无黑框计划任务 / Linux `systemd --user`） |
 | `t3-qqbot bridge [--config <path>]` | 仅启动 T3 桥接服务（默认监听 `127.0.0.1:18773`） |
 | `t3-qqbot gateway [--config <path>]` | 仅启动 QQ 官方 WebSocket 网关（支持双机分离最小配置） |
 | `t3-qqbot bind --scope <scope> [--workspace <dir>] [--thread <id>] [--install-media-mcp] [--config <path>]` | 校验并写入 QQ 与 T3 工作区/会话绑定 |

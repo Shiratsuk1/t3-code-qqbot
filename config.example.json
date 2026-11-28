@@ -12,6 +12,8 @@
     "port": 18773,
     "proactiveBackgroundReports": false,
     "maxMessageChars": 1600,
+    "autoSettleThread": false,
+    "enableSlashCommands": true,
     "enableStreaming": true
   },
   "gateway": {

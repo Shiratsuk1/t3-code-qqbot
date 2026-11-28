@@ -16,6 +16,7 @@ Environment=NODE_NO_WARNINGS=1
 ExecStart=/usr/bin/node /opt/t3-code-qqbot/dist/cli.mjs start --config /opt/t3-code-qqbot/config.json
 Restart=always
 RestartSec=5
+KillMode=control-group
 
 [Install]
 WantedBy=default.target

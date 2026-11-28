@@ -40,6 +40,7 @@ export type AttachmentErrorCode =
   | 'MISSING_URL'
   | 'INVALID_URL'
   | 'HOST_NOT_ALLOWED'
+  | 'DNS_FAILED'
   | 'REDIRECT_REJECTED'
   | 'DOWNLOAD_HTTP'
   | 'DOWNLOAD_TIMEOUT'
@@ -241,7 +242,12 @@ export function sanitizeDisplayFileName(rawName: string | undefined, fallback: s
   return chosen.length > 200 ? chosen.slice(-200) : chosen;
 }
 
-function isIpOrLoopbackHost(host: string): boolean {
+function stripTrailingDots(host: string): string {
+  return host.replace(/\.+$/, '');
+}
+
+function isIpOrLoopbackHost(rawHost: string): boolean {
+  const host = stripTrailingDots(rawHost.trim().toLowerCase());
   if (!host) return true;
   if (
     host === 'localhost' ||
@@ -258,55 +264,160 @@ function isIpOrLoopbackHost(host: string): boolean {
   return false;
 }
 
+function parseIpv4Octets(raw: string): [number, number, number, number] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(raw);
+  if (!m) return null;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = Number(m[3]);
+  const d = Number(m[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return null;
+  return [a, b, c, d];
+}
+
+function isBlockedIpv4Octets(a: number, b: number, c: number, _d: number): boolean {
+  if (a === 0) return true; // 0.0.0.0/8 ("this" network)
+  if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local & cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol assignments)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT / Tailscale)
+  if (a >= 224) return true; // multicast (224.0.0.0/4) / reserved (240.0.0.0/4)
+  // Deliberately allows 198.18.0.0/15 (RFC 2544 / Clash & Mihomo TUN Fake-IP)
+  return false;
+}
+
+function parseIpv6Groups(raw: string): number[] | null {
+  if (!raw.includes(':')) return null;
+  let working = raw;
+  let ipv4Tail: [number, number] | null = null;
+  const lastColon = working.lastIndexOf(':');
+  const tail = working.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const octets = parseIpv4Octets(tail);
+    if (!octets) return null;
+    ipv4Tail = [(octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]];
+    working = working.slice(0, lastColon);
+    if (working.endsWith(':')) {
+      // Preserve `::` compression when IPv4 tail followed `::` (e.g. `::127.0.0.1`)
+      working += ':';
+    }
+  }
+
+  const targetGroups = ipv4Tail ? 6 : 8;
+  const halves = working.split('::');
+  if (halves.length > 2) return null;
+
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out: number[] = [];
+    for (const token of tokens) {
+      if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+      out.push(Number.parseInt(token, 16));
+    }
+    return out;
+  };
+
+  let groups: number[];
+  if (halves.length === 1) {
+    const parsed = parsePart(halves[0]);
+    if (!parsed || parsed.length !== targetGroups) return null;
+    groups = parsed;
+  } else {
+    const left = parsePart(halves[0]);
+    const right = parsePart(halves[1]);
+    if (!left || !right) return null;
+    const missing = targetGroups - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...Array<number>(missing).fill(0), ...right];
+  }
+
+  if (ipv4Tail) {
+    groups.push(ipv4Tail[0], ipv4Tail[1]);
+  }
+  return groups.length === 8 ? groups : null;
+}
+
+function isBlockedIpv4FromHextets(hi: number, lo: number): boolean {
+  return isBlockedIpv4Octets((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff);
+}
+
 /**
  * Returns true if an IPv4 or IPv6 address belongs to a loopback, private, link-local,
- * metadata, or CGNAT range that must be blocked for SSRF protection.
+ * metadata, CGNAT, or embedded-IPv4 special range that must be blocked for SSRF protection.
+ * Fails closed (returns true) for malformed/unparseable IP strings.
  * Deliberately allows `198.18.0.0/15` (RFC 2544 benchmark / Clash & Mihomo TUN Fake-IP).
  */
 export function isBlockedIpAddress(rawIp: string): boolean {
-  const ip = rawIp.trim().toLowerCase();
+  let ip = rawIp.trim().toLowerCase();
+  if (!ip) return true;
+  if (ip.startsWith('[') && ip.endsWith(']')) {
+    ip = ip.slice(1, -1).trim();
+  }
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx !== -1) {
+    ip = ip.slice(0, zoneIdx);
+  }
   if (!ip) return true;
 
-  // Handle IPv4-mapped IPv6 addresses like `::ffff:127.0.0.1` or `::ffff:7f00:1`
-  if (ip.startsWith('::ffff:')) {
-    const rest = ip.slice('::ffff:'.length);
-    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(rest)) {
-      return isBlockedIpAddress(rest);
-    }
-    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest);
-    if (hexMatch) {
-      const hi = Number.parseInt(hexMatch[1], 16);
-      const lo = Number.parseInt(hexMatch[2], 16);
-      return isBlockedIpAddress(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
-    }
-  }
-
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  const v4 = parseIpv4Octets(ip);
   if (v4) {
-    const [a, b, c, d] = v4.slice(1).map(Number);
-    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
-    if (a === 0) return true; // 0.0.0.0/8
-    if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
-    if (a === 127) return true; // 127.0.0.0/8 (loopback)
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local & cloud metadata)
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
-    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT / Tailscale)
-    if (a >= 224) return true; // multicast / reserved
-    return false;
+    return isBlockedIpv4Octets(v4[0], v4[1], v4[2], v4[3]);
   }
 
-  // IPv6 checks
-  const cleaned = ip.split('%')[0];
-  if (cleaned === '::' || cleaned === '::1') return true;
-  if (/^f[cd][0-9a-f]{2}:/.test(cleaned)) return true; // fc00::/7 ULA
-  if (/^fe[89ab][0-9a-f]:/.test(cleaned)) return true; // fe80::/10 link-local
-  if (/^ff[0-9a-f]{2}:/.test(cleaned)) return true; // ff00::/8 multicast
+  const g = parseIpv6Groups(ip);
+  if (!g) return true; // Fail closed on unparseable IP
+
+  // Unspecified :: and loopback ::1
+  const first6Zero = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+  if (first6Zero && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
+
+  // IPv4-mapped IPv6 (::ffff:0:0/96) — handles both canonical and expanded forms
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+    return isBlockedIpv4FromHextets(g[6], g[7]);
+  }
+  // IPv4-translated IPv6 (::ffff:0:0:0/96, RFC 2765)
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+    return isBlockedIpv4FromHextets(g[6], g[7]);
+  }
+  // Deprecated IPv4-compatible IPv6 (::/96, excluding :: and ::1 already blocked above)
+  if (first6Zero) {
+    return true;
+  }
+  // NAT64 well-known prefix (64:ff9b::/96, RFC 6052) & local-use NAT64 (64:ff9b:1::/48)
+  if (g[0] === 0x0064 && g[1] === 0xff9b) {
+    if (g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      return isBlockedIpv4FromHextets(g[6], g[7]);
+    }
+    if (g[2] === 1) return true;
+  }
+  // 6to4 (2002::/16) embeds IPv4 in groups 1 and 2
+  if (g[0] === 0x2002) {
+    return isBlockedIpv4FromHextets(g[1], g[2]);
+  }
+  // Teredo (2001:0000::/32) embeds obfuscated (XOR 0xffff) IPv4 in groups 6 and 7
+  if (g[0] === 0x2001 && g[1] === 0x0000) {
+    return isBlockedIpv4FromHextets(g[6] ^ 0xffff, g[7] ^ 0xffff);
+  }
+  // Discard prefix (100::/64)
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+  // ULA (fc00::/7)
+  if ((g[0] & 0xfe00) === 0xfc00) return true;
+  // Link-local unicast (fe80::/10)
+  if ((g[0] & 0xffc0) === 0xfe80) return true;
+  // Deprecated site-local (fec0::/10)
+  if ((g[0] & 0xffc0) === 0xfec0) return true;
+  // Multicast (ff00::/8)
+  if ((g[0] & 0xff00) === 0xff00) return true;
+
   return false;
 }
 
 export function isValidAttachmentHostPattern(rawPattern: string): boolean {
-  const pattern = rawPattern.trim().toLowerCase();
+  const pattern = stripTrailingDots(rawPattern.trim().toLowerCase());
   if (!pattern || pattern.length > 253) return false;
   const isWildcard = pattern.startsWith('*.');
   const domain = isWildcard ? pattern.slice(2) : pattern;
@@ -324,10 +435,10 @@ export function isValidAttachmentHostPattern(rawPattern: string): boolean {
 }
 
 export function isHostAllowed(hostname: string, allowlist: Iterable<string>): boolean {
-  const host = hostname.trim().toLowerCase();
+  const host = stripTrailingDots(hostname.trim().toLowerCase());
   if (!host || isIpOrLoopbackHost(host)) return false;
   for (const rawEntry of allowlist) {
-    const entry = rawEntry.trim().toLowerCase();
+    const entry = stripTrailingDots(rawEntry.trim().toLowerCase());
     if (!entry) continue;
     if (entry.startsWith('*.')) {
       if (!isValidAttachmentHostPattern(entry)) continue;
@@ -529,20 +640,35 @@ function parseAllowedAttachmentUrl(rawUrl: string, hosts: readonly string[]): UR
   return url;
 }
 
-async function verifyPublicDnsResolution(hostname: string, lookupImpl: DnsLookupFn): Promise<void> {
+async function verifyPublicDnsResolution(
+  hostname: string,
+  lookupImpl: DnsLookupFn,
+  fileName?: string,
+): Promise<void> {
   let records: { address: string }[];
   try {
     records = await lookupImpl(hostname);
-  } catch {
-    // Let fetch surface the real network/DNS error cleanly
-    return;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new AttachmentError(
+      'DNS_FAILED',
+      `Failed to resolve QQ attachment origin: ${hostname} (${reason})`,
+      { host: hostname, fileName },
+    );
+  }
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new AttachmentError(
+      'DNS_FAILED',
+      `DNS returned no records for QQ attachment origin: ${hostname}`,
+      { host: hostname, fileName },
+    );
   }
   for (const record of records) {
     if (isBlockedIpAddress(record.address)) {
       throw new AttachmentError(
         'HOST_NOT_ALLOWED',
         `Blocked QQ attachment origin resolving to private/loopback IP: ${hostname} (${record.address})`,
-        { host: hostname },
+        { host: hostname, fileName },
       );
     }
   }
@@ -596,7 +722,7 @@ export async function saveAttachment(
 
   let currentUrl = parseAllowedAttachmentUrl(item.url, hostList);
   if (lookupImpl) {
-    await verifyPublicDnsResolution(currentUrl.hostname, lookupImpl);
+    await verifyPublicDnsResolution(currentUrl.hostname, lookupImpl, displayHint);
   }
   const overallController = new AbortController();
   const overallTimer = setTimeout(() => {
@@ -659,9 +785,19 @@ export async function saveAttachment(
             { status: response.status, fileName: displayHint },
           );
         }
-        currentUrl = parseAllowedAttachmentUrl(new URL(location, currentUrl).href, hostList);
+        let nextHref: string;
+        try {
+          nextHref = new URL(location, currentUrl).href;
+        } catch {
+          throw new AttachmentError(
+            'REDIRECT_REJECTED',
+            `QQ attachment redirect target is invalid (HTTP ${response.status})`,
+            { status: response.status, fileName: displayHint },
+          );
+        }
+        currentUrl = parseAllowedAttachmentUrl(nextHref, hostList);
         if (lookupImpl) {
-          await verifyPublicDnsResolution(currentUrl.hostname, lookupImpl);
+          await verifyPublicDnsResolution(currentUrl.hostname, lookupImpl, displayHint);
         }
         continue;
       }
@@ -820,6 +956,7 @@ export type SanitizeOutboundQQTextOptions = {
 
 const URI_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
 const BARE_URI_PREFIX_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//;
+const NON_SLASH_AUTOLINK_SCHEMES = new Set(['mailto', 'tel', 'javascript', 'data', 'blob']);
 const SCHEME_CHAR_RE = /[a-zA-Z0-9+.-]/;
 const BARE_URI_STOP_CHAR_RE = /[\s<>，。；：！？、（）《》【】「」『』“”‘’]/;
 const BARE_URI_TRAILING_PUNCT_RE = /^[.,;:!?'"\}]$/;
@@ -1023,7 +1160,7 @@ function tryParseMarkdownLink(
           replacement: shouldRewrite ? formatSanitizedLinkLabel(label) : text.slice(startIndex, titleClose + 1),
         };
       }
-      if (scheme === 'file') {
+      if (scheme === 'file' || (!isPublic && text.slice(afterColonIdx, afterColonIdx + 2) === '//')) {
         k++;
         continue;
       }
@@ -1132,13 +1269,21 @@ export function sanitizeOutboundQQText(
     }
 
     if (ch === '<' && i + 1 < text.length && isAsciiLetter(text.charCodeAt(i + 1))) {
-      const autolinkMatch = BARE_URI_PREFIX_RE.exec(text.slice(i + 1, i + 41));
+      const slice = text.slice(i + 1, i + 41);
+      const autolinkSlashMatch = BARE_URI_PREFIX_RE.exec(slice);
+      const autolinkColonMatch = !autolinkSlashMatch ? URI_SCHEME_RE.exec(slice) : null;
+      const autolinkMatch =
+        autolinkSlashMatch ??
+        (autolinkColonMatch && NON_SLASH_AUTOLINK_SCHEMES.has(autolinkColonMatch[1].toLowerCase())
+          ? autolinkColonMatch
+          : null);
       if (autolinkMatch) {
         const scheme = autolinkMatch[1].toLowerCase();
         if (!PUBLIC_LINK_SCHEMES.has(scheme)) {
-          let end = i + 1 + autolinkMatch[0].length;
+          const bodyStart = i + 1 + autolinkMatch[0].length;
+          let end = bodyStart;
           while (end < text.length && !/[\s<>]/.test(text[end])) end++;
-          if (end < text.length && text[end] === '>') {
+          if (end < text.length && text[end] === '>' && end > bodyStart) {
             out += '「内部链接」';
             i = end + 1;
             continue;
@@ -1156,11 +1301,6 @@ export function sanitizeOutboundQQText(
       const bareMatch = BARE_URI_PREFIX_RE.exec(text.slice(i, i + 40));
       if (bareMatch) {
         const scheme = bareMatch[1].toLowerCase();
-        if (PUBLIC_LINK_SCHEMES.has(scheme)) {
-          out += bareMatch[0];
-          i += bareMatch[0].length;
-          continue;
-        }
         const prefixEnd = i + bareMatch[0].length;
         let end = prefixEnd;
         let parenDepth = 0;
@@ -1190,6 +1330,15 @@ export function sanitizeOutboundQQText(
             continue;
           }
           break;
+        }
+
+        if (PUBLIC_LINK_SCHEMES.has(scheme)) {
+          // Consume the entire public http(s):// URL atomically so query parameters like
+          // `https://example.com/open?target=vscode://file/a` are never partially mangled.
+          const publicEnd = trimmedEnd > prefixEnd ? trimmedEnd : prefixEnd;
+          out += text.slice(i, publicEnd);
+          i = publicEnd;
+          continue;
         }
 
         if (trimmedEnd > prefixEnd || options.streaming) {
