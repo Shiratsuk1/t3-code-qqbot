@@ -53,6 +53,7 @@ import { T3Cli } from './t3-cli.ts';
 import {
   createNativeThread,
   dispatchMessage,
+  getThreadProjectionSummary,
   getThreadState,
   readReply,
   rollbackThreadTurns,
@@ -61,7 +62,7 @@ import {
   stopNativeThread,
   TERMINAL_RUN_STATUSES,
 } from './t3-ws.ts';
-import type { NativeModelSelection } from './t3-ws.ts';
+import type { NativeModelSelection, ThreadProjectionSummary } from './t3-ws.ts';
 import type {
   Attachment,
   Credentials,
@@ -574,6 +575,7 @@ export async function createBridgeRuntime(
     sendC2CStreamMessage?: MessageApi['sendC2CStreamMessage'];
     readReplyImpl?: typeof readReply;
     dispatchMessageImpl?: typeof dispatchMessage;
+    getThreadProjectionImpl?: typeof getThreadProjectionSummary;
     settleThreadImpl?: typeof settleNativeThread;
     observerImpl?: Observer;
     withReadSession?: <T>(fn: (token: string) => Promise<T>) => Promise<T>;
@@ -616,6 +618,7 @@ export async function createBridgeRuntime(
   const sendText = options.sendText ?? ((target: ReplyAddress, text: string) => qq.sendText(target, text));
   const readReplyFn = options.readReplyImpl ?? readReply;
   const dispatchMessageFn = options.dispatchMessageImpl ?? dispatchMessage;
+  const getThreadProjectionFn = options.getThreadProjectionImpl ?? getThreadProjectionSummary;
   const settleThreadFn = options.settleThreadImpl ?? settleNativeThread;
   const slowTaskNoticeMs = options.slowTaskNoticeMs ?? DEFAULT_SLOW_TASK_NOTICE_MS;
   const streamClient = new ApiClient({ defaultTimeoutMs: 10_000 });
@@ -641,9 +644,17 @@ export async function createBridgeRuntime(
   const recentTasksCache = new Map<string, string[]>();
   const scopeDispatchQueues = new Map<string, Promise<void>>();
   const activeRunsByThread = new Map<string, number>();
-  const activeObservedRuns = new Set<string>();
+  const activeObservedRuns = new Map<string, Promise<void>>();
   const timing = (stage: string, key: string, runId: string, ...details: (string | number)[]) =>
     console.info('QQ_T3_TIMING', stage, key, runId, Date.now(), ...details);
+
+  const fetchThreadProjection = (threadId: string): Promise<ThreadProjectionSummary> =>
+    options.withReadSession
+      ? options.withReadSession(token => getThreadProjectionFn(config.t3.origin, token, threadId))
+      : t3Cli.withSession(
+          { scopes: ['orchestration:read'], ttl: '2m', label: 'T3 QQBot inspect thread' },
+          token => getThreadProjectionFn(config.t3.origin, token, threadId),
+        );
 
   function enqueueScopeDispatch<T>(scopeHash: string, fn: () => Promise<T>): Promise<T> {
     const prev = scopeDispatchQueues.get(scopeHash) ?? Promise.resolve();
@@ -895,7 +906,7 @@ export async function createBridgeRuntime(
     }
   }
 
-  async function observeRun(
+  async function observeRunInternal(
     key: string,
     reply: ReplyAddress,
     threadId: string,
@@ -903,36 +914,44 @@ export async function createBridgeRuntime(
     sequence?: number,
     live = true,
     emptyCompletedNotice?: string,
-  ): Promise<void> {
-    if (activeObservedRuns.has(runId)) {
+    steerWhenReadyRunId?: string,
+  ): Promise<{ promotedToRunId?: string }> {
+    const existingObservation = activeObservedRuns.get(runId);
+    if (existingObservation) {
       console.info('Skipping duplicate concurrent observation for run', runId);
-      return;
+      await existingObservation.catch(() => {});
+      return {};
     }
-    activeObservedRuns.add(runId);
-    activeRunsByThread.set(threadId, (activeRunsByThread.get(threadId) ?? 0) + 1);
 
-    const maxChars = config.bridge.maxMessageChars;
-    const streams = new Map<
-      string,
-      {
-        session: StreamSession;
-        api: ReplyStreamApi;
-        failedBeforeLive: boolean;
-        finishing: boolean;
-        lastQueued: string;
-        loggedErrorKeys: Set<string>;
+    let promotedToRunId: string | undefined;
+    let finished = false;
+    const runPromise = (async () => {
+      if (live) {
+        activeRunsByThread.set(threadId, (activeRunsByThread.get(threadId) ?? 0) + 1);
       }
-    >();
-    const observedItems = new Set<string>();
-    let slowNoticeTimer: NodeJS.Timeout | undefined;
-    let slowNoticeSent = false;
 
-    const clearSlowNoticeTimer = () => {
-      if (slowNoticeTimer) {
-        clearTimeout(slowNoticeTimer);
-        slowNoticeTimer = undefined;
-      }
-    };
+      const maxChars = config.bridge.maxMessageChars;
+      const streams = new Map<
+        string,
+        {
+          session: StreamSession;
+          api: ReplyStreamApi;
+          failedBeforeLive: boolean;
+          finishing: boolean;
+          lastQueued: string;
+          loggedErrorKeys: Set<string>;
+        }
+      >();
+      const observedItems = new Set<string>();
+      let slowNoticeTimer: NodeJS.Timeout | undefined;
+      let slowNoticeSent = false;
+
+      const clearSlowNoticeTimer = () => {
+        if (slowNoticeTimer) {
+          clearTimeout(slowNoticeTimer);
+          slowNoticeTimer = undefined;
+        }
+      };
 
     const sendPlainWithRecoveryFallback = async (content: string): Promise<{ id?: string }> => {
       try {
@@ -1245,7 +1264,7 @@ export async function createBridgeRuntime(
       (<T>(fn: (token: string) => Promise<T>) =>
         t3Cli.withSession({ scopes: ['orchestration:read'], ttl: '45m', label: 'T3 QQBot reply' }, fn));
 
-    if (live && slowTaskNoticeMs > 0) {
+    if (live && reply.scope !== 'c2c' && slowTaskNoticeMs > 0) {
       slowNoticeTimer = setTimeout(() => {
         slowNoticeTimer = undefined;
         if (slowNoticeSent || observedItems.size > 0 || shutdownController.signal.aborted) return;
@@ -1262,6 +1281,7 @@ export async function createBridgeRuntime(
       const result = await withReadSession(token =>
         readReplyFn(config.t3.origin, token, threadId, runId, {
           afterSequence: sequence,
+          abortIfMissingInSnapshot: !live,
           signal: shutdownController.signal,
           onMessage: async item => {
             try {
@@ -1288,7 +1308,33 @@ export async function createBridgeRuntime(
 
       if (!result.body) {
         console.info('T3 finished without a text reply', key, runId, result.status);
-        if (result.status !== 'completed') {
+        if (!live && result.status === 'missing') {
+          console.info('Skipping missing/pruned run during recovery', key, runId);
+        } else if (result.status === 'cancelled' && live) {
+          // A queued run parked with steerWhenReadyRunId is marked cancelled by T3 when promoted into the target run.
+          let targetId: string | undefined;
+          if (options.getThreadProjectionImpl || !options.readReplyImpl) {
+            const proj = await fetchThreadProjection(threadId).catch(() => null);
+            const messageId = `qq-message:${key}`;
+            const promotedItem = proj?.turnItems.find(
+              item => item.messageId === messageId && item.runId && item.runId !== runId,
+            );
+            if (promotedItem?.runId) {
+              targetId = promotedItem.runId;
+            }
+          } else if (steerWhenReadyRunId && steerWhenReadyRunId !== runId) {
+            targetId = steerWhenReadyRunId;
+          }
+          if (targetId && targetId !== runId) {
+            promotedToRunId = targetId;
+            console.info('Queued run was promoted to steer active run', key, runId, '->', targetId);
+          } else {
+            await sendNoticeWithRecoveryFallback(
+              'T3 Code 本轮任务未完成（状态：cancelled），请在 T3 Code 中查看详情。',
+              'non-completed-run',
+            );
+          }
+        } else if (result.status !== 'completed') {
           const statusText = result.status === 'interrupted' ? '已中断' : `状态：${result.status}`;
           await sendNoticeWithRecoveryFallback(
             `T3 Code 本轮任务未完成（${statusText}），请在 T3 Code 中查看详情。`,
@@ -1309,17 +1355,22 @@ export async function createBridgeRuntime(
       // Write run-level completion receipt so startup auto-recovery will not re-observe finished runs
       await writeFile(join(root, digest(runId) + '.delivered'), result.status, { mode: 0o600 }).catch(() => {});
       shouldAutoSettle =
+        live &&
         Boolean(config.bridge.autoSettleThread) &&
         result.status === 'completed' &&
         !result.backgroundTaskIds.length;
     } finally {
+      finished = true;
       clearSlowNoticeTimer();
       activeObservedRuns.delete(runId);
-      const remaining = Math.max(0, (activeRunsByThread.get(threadId) ?? 1) - 1);
-      if (remaining === 0) {
-        activeRunsByThread.delete(threadId);
-      } else {
-        activeRunsByThread.set(threadId, remaining);
+      let remaining = activeRunsByThread.get(threadId) ?? 0;
+      if (live) {
+        remaining = Math.max(0, remaining - 1);
+        if (remaining === 0) {
+          activeRunsByThread.delete(threadId);
+        } else {
+          activeRunsByThread.set(threadId, remaining);
+        }
       }
       if (shouldAutoSettle && remaining === 0) {
         void (options.withReadSession
@@ -1331,6 +1382,74 @@ export async function createBridgeRuntime(
         ).catch(() => {});
       }
     }
+    })();
+
+    if (!finished) {
+      activeObservedRuns.set(runId, runPromise);
+    }
+    await runPromise;
+    return { promotedToRunId };
+  }
+
+  async function observeRun(
+    key: string,
+    reply: ReplyAddress,
+    threadId: string,
+    runId: string,
+    sequence?: number,
+    live = true,
+    emptyCompletedNotice?: string,
+  ): Promise<void> {
+    await observeRunInternal(key, reply, threadId, runId, sequence, live, emptyCompletedNotice);
+  }
+
+  async function followSteeredRun(
+    key: string,
+    reply: ReplyAddress,
+    binding: ResolvedBinding,
+    scope: string,
+    threadId: string,
+    targetRunId: string,
+    sequence: number | undefined,
+    emptyCompletedNotice?: string,
+  ): Promise<void> {
+    const existing = activeObservedRuns.get(targetRunId);
+    if (existing) {
+      await existing.catch(() => {});
+    } else {
+      await observeRunInternal(key, reply, threadId, targetRunId, sequence, true, emptyCompletedNotice);
+    }
+
+    // If the steered run finished before reading this steer message, T3 automatically requeues
+    // it as a new follow-up run with userMessageId === `qq-message:${key}`. Detect and observe it.
+    if (shutdownController.signal.aborted) return;
+    if (!options.getThreadProjectionImpl && options.dispatchMessageImpl) return;
+    const proj = await fetchThreadProjection(threadId).catch(() => null);
+    if (!proj) return;
+    const messageId = `qq-message:${key}`;
+    const followUpRun = proj.runs.find(run => run.userMessageId === messageId && run.id !== targetRunId);
+    if (!followUpRun || activeObservedRuns.has(followUpRun.id)) return;
+    const deliveredPath = join(root, digest(followUpRun.id) + '.delivered');
+    const alreadyDone = await readFile(deliveredPath).then(
+      () => true,
+      err => ((err as NodeJS.ErrnoException).code === 'ENOENT' ? false : Promise.reject(err)),
+    );
+    if (alreadyDone) return;
+    const followRecord: PersistedRunRecord = {
+      key,
+      scope,
+      scopeHash: binding.scopeHash,
+      reply,
+      thread: threadId,
+      runId: followUpRun.id,
+      workspace: binding.workspace,
+      sequence: sequence ?? 0,
+    };
+    await writeFile(join(root, digest(followUpRun.id) + '.run.json'), JSON.stringify(followRecord), {
+      mode: 0o600,
+    }).catch(() => {});
+    console.info('Observing T3 unread-steer follow-up run', key, threadId, followUpRun.id);
+    await observeRunInternal(key, reply, threadId, followUpRun.id, sequence, true, emptyCompletedNotice);
   }
 
   async function relay(event: InboundEvent, target: Target, binding: ResolvedBinding, scope: string): Promise<void> {
@@ -1409,7 +1528,7 @@ export async function createBridgeRuntime(
     });
 
     try {
-      const { threadId, accepted, wasAlreadyRunning } = await enqueueScopeDispatch(binding.scopeHash, async () => {
+      const { threadId, accepted } = await enqueueScopeDispatch(binding.scopeHash, async () => {
         const uploadedAttachments: NativeAttachment[] = [];
         const localFallbackFiles: LocalFallbackAttachment[] = [];
         try {
@@ -1604,23 +1723,27 @@ export async function createBridgeRuntime(
               key,
               text: dispatchText,
               attachments: uploadedAttachments,
+              mode: 'steer',
             }),
           );
-          const alreadyRunning = (activeRunsByThread.get(resolvedThreadId) ?? 0) > 0;
-          const record: PersistedRunRecord = {
-            key,
-            scope,
-            scopeHash: binding.scopeHash,
-            reply,
-            thread: resolvedThreadId,
-            runId: dispatchResult.runId,
-            workspace: binding.workspace,
-            sequence: dispatchResult.sequence,
-          };
-          await writeFile(join(root, digest(dispatchResult.runId) + '.run.json'), JSON.stringify(record), {
-            mode: 0o600,
-          });
-          return { threadId: resolvedThreadId, accepted: dispatchResult, wasAlreadyRunning: alreadyRunning };
+          const shouldPersistRecord =
+            dispatchResult.delivery !== 'steered' || !activeObservedRuns.has(dispatchResult.runId);
+          if (shouldPersistRecord) {
+            const record: PersistedRunRecord = {
+              key,
+              scope,
+              scopeHash: binding.scopeHash,
+              reply,
+              thread: resolvedThreadId,
+              runId: dispatchResult.runId,
+              workspace: binding.workspace,
+              sequence: dispatchResult.sequence,
+            };
+            await writeFile(join(root, digest(dispatchResult.runId) + '.run.json'), JSON.stringify(record), {
+              mode: 0o600,
+            });
+          }
+          return { threadId: resolvedThreadId, accepted: dispatchResult };
         } catch (error) {
           await unlink(receipt).catch(() => {});
           for (const att of uploadedAttachments) {
@@ -1631,12 +1754,46 @@ export async function createBridgeRuntime(
         }
       });
 
-      timing('dispatch_ack', key, accepted.runId);
-      console.info('T3 accepted', key, threadId, accepted.runId);
-      if (wasAlreadyRunning) {
-        await sendNoticeSafe(reply, '已加入队列，等待当前任务完成。', 'queued-notice', key);
+      timing('dispatch_ack', key, accepted.runId, accepted.delivery ?? 'started');
+      console.info('T3 accepted', key, threadId, accepted.runId, accepted.delivery ?? 'started');
+      if (accepted.delivery === 'steered') {
+        await followSteeredRun(
+          key,
+          reply,
+          binding,
+          scope,
+          threadId,
+          accepted.runId,
+          accepted.sequence,
+          emptyCompletedNotice,
+        );
+      } else {
+        if (accepted.delivery === 'queued' && !accepted.steerWhenReadyRunId) {
+          await sendNoticeSafe(reply, '已加入队列，等待当前任务完成。', 'queued-notice', key);
+        }
+        const { promotedToRunId } = await observeRunInternal(
+          key,
+          reply,
+          threadId,
+          accepted.runId,
+          accepted.sequence,
+          true,
+          emptyCompletedNotice,
+          accepted.steerWhenReadyRunId,
+        );
+        if (promotedToRunId) {
+          await followSteeredRun(
+            key,
+            reply,
+            binding,
+            scope,
+            threadId,
+            promotedToRunId,
+            accepted.sequence,
+            emptyCompletedNotice,
+          );
+        }
       }
-      await observeRun(key, reply, threadId, accepted.runId, accepted.sequence, true, emptyCompletedNotice);
     } finally {
       stopTyping();
     }
@@ -1762,6 +1919,7 @@ export async function createBridgeRuntime(
         return;
       }
       const now = Date.now();
+      const pendingByThread = new Map<string, PersistedRunRecord[]>();
       for (const name of entries) {
         if (shutdownController.signal.aborted) break;
         if (!name.endsWith('.run.json')) continue;
@@ -1778,6 +1936,76 @@ export async function createBridgeRuntime(
             err => ((err as NodeJS.ErrnoException).code === 'ENOENT' ? false : Promise.reject(err)),
           );
           if (alreadyFinished || activeObservedRuns.has(record.runId)) continue;
+          const bucket = pendingByThread.get(record.thread) ?? [];
+          bucket.push(record);
+          pendingByThread.set(record.thread, bucket);
+        } catch (error) {
+          console.warn('Startup recovery scan skipped file', name, error instanceof Error ? error.message : String(error));
+        }
+      }
+
+      const shouldPrecheckProjection = Boolean(options.getThreadProjectionImpl) || !options.readReplyImpl;
+      for (const [threadId, records] of pendingByThread) {
+        if (shutdownController.signal.aborted) break;
+        let projection: ThreadProjectionSummary | null = null;
+        if (shouldPrecheckProjection) {
+          try {
+            projection = await fetchThreadProjection(threadId);
+          } catch (error) {
+            console.warn(
+              'Startup recovery skipped thread (failed to inspect projection)',
+              threadId,
+              error instanceof Error ? error.message : String(error),
+            );
+            continue;
+          }
+        }
+        for (const record of records) {
+          if (shutdownController.signal.aborted) break;
+          if (activeObservedRuns.has(record.runId)) continue;
+          if (projection) {
+            const matchedRun = projection.runs.find(r => r.id === record.runId);
+            const runDeliveredPath = join(root, digest(record.runId) + '.delivered');
+            if (!matchedRun) {
+              // Historical run is no longer present in T3 (pruned/rolled back/expired): mark done so it never leaks a 40m observer.
+              await writeFile(runDeliveredPath, 'missing', { mode: 0o600 }).catch(() => {});
+              continue;
+            }
+            if (TERMINAL_RUN_STATUSES.has(matchedRun.status ?? '')) {
+              const runItems = projection.turnItems.filter(item => item.runId === record.runId);
+              const assistantItems = runItems.filter(
+                item => item.type === 'assistant_message' && item.id && item.text?.trim(),
+              );
+              const hasPendingSubagent = runItems.some(
+                item => item.type === 'subagent' && !TERMINAL_RUN_STATUSES.has(item.status ?? ''),
+              );
+              let allChunksAlreadyDelivered = assistantItems.length > 0 && !hasPendingSubagent;
+              if (allChunksAlreadyDelivered) {
+                for (const item of assistantItems) {
+                  const chunks = splitMarkdownChunks(
+                    sanitizeOutboundWithFallback(item.text!),
+                    config.bridge.maxMessageChars,
+                  );
+                  for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
+                    const chunkReceipt = join(root, digest(`${record.runId}\0${item.id}\0${chunkIndex}`) + '.delivered');
+                    const exists = await readFile(chunkReceipt).then(
+                      () => true,
+                      err => ((err as NodeJS.ErrnoException).code === 'ENOENT' ? false : Promise.reject(err)),
+                    );
+                    if (!exists) {
+                      allChunksAlreadyDelivered = false;
+                      break;
+                    }
+                  }
+                  if (!allChunksAlreadyDelivered) break;
+                }
+              }
+              if (allChunksAlreadyDelivered) {
+                await writeFile(runDeliveredPath, matchedRun.status ?? 'completed', { mode: 0o600 }).catch(() => {});
+                continue;
+              }
+            }
+          }
           console.info('Auto-recovering unfinished run on startup', record.runId, record.thread);
           void observeRun(record.key, record.reply, record.thread, record.runId, record.sequence, false).catch(
             error => {
@@ -1788,8 +2016,6 @@ export async function createBridgeRuntime(
               );
             },
           );
-        } catch (error) {
-          console.warn('Startup recovery scan skipped file', name, error instanceof Error ? error.message : String(error));
         }
       }
     })();

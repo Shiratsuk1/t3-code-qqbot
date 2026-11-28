@@ -1070,7 +1070,11 @@ test('bridge serializes inbound dispatch per scope, accepts pure-quote & unknown
         // Make first dispatch slower than second to prove serial queue preserves arrival order!
         if (mySeq === 1) await new Promise(r => setTimeout(r, 35));
         dispatchedTexts.push(msg.text);
-        return { runId: `run-ser-${mySeq}`, sequence: mySeq };
+        return {
+          runId: `run-ser-${mySeq}`,
+          sequence: mySeq,
+          delivery: mySeq === 1 ? 'started' : 'queued',
+        };
       },
       readReplyImpl: async (_origin, _token, _threadId, runId, opts = {}) => {
         const now = new Date().toISOString();
@@ -1195,6 +1199,178 @@ test('rotateLogFileIfNeeded rotates >maxBytes keeping .1/.2 and cleanupStaleStat
     assert.equal(existsSync(freshRec), true);
     assert.equal(existsSync(keepOther), true);
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('bridge steers active run without queued notice, follows unread-steer requeue, suppresses C2C slow notice, and pre-filters pruned startup recovery runs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-steer-'));
+  const stateDir = join(dir, 'state');
+  await mkdir(stateDir, { recursive: true });
+  const config = parseConfig(
+    {
+      stateDir,
+      t3: { origin: 'http://127.0.0.1:3773' },
+      bridge: { host: '127.0.0.1', port: 18999, enableStreaming: false },
+      bindings: [{ scope: 'c2c:U_STEER', workspace: dir, threadId: 'thread-steer' }],
+    },
+    join(dir, 'config.json'),
+  );
+  config.bridge.port = 0;
+
+  // Pre-seed two old .run.json files: one pruned from T3, one already completely delivered via chunk receipt
+  await writeFile(
+    join(stateDir, digest('run-pruned') + '.run.json'),
+    JSON.stringify({
+      key: 'k-pruned',
+      scope: 'c2c:U_STEER',
+      scopeHash: digest('c2c:U_STEER'),
+      reply: { scope: 'c2c', targetId: 'U_STEER', msgId: 'M_OLD_1' },
+      thread: 'thread-steer',
+      runId: 'run-pruned',
+      workspace: dir,
+      sequence: 1,
+    }),
+  );
+  await writeFile(
+    join(stateDir, digest('run-done-legacy') + '.run.json'),
+    JSON.stringify({
+      key: 'k-legacy',
+      scope: 'c2c:U_STEER',
+      scopeHash: digest('c2c:U_STEER'),
+      reply: { scope: 'c2c', targetId: 'U_STEER', msgId: 'M_OLD_2' },
+      thread: 'thread-steer',
+      runId: 'run-done-legacy',
+      workspace: dir,
+      sequence: 2,
+    }),
+  );
+  await writeFile(join(stateDir, digest(`run-done-legacy\0item-legacy\0${0}`) + '.delivered'), 'qq-old');
+
+  const sentTexts: string[] = [];
+  const observedRunIds: string[] = [];
+  let releaseRun1!: () => void;
+  let dispatchNum = 0;
+  let steerKey = '';
+  let run1Finished = false;
+
+  const runtime = await createBridgeRuntime(
+    config,
+    { appId: 'app-1', appSecret: 'sec-1', bridgeSecret: 'secret-token' },
+    {
+      attachFileLogger: false,
+      autoRecoverOnStartup: true,
+      slowTaskNoticeMs: 25,
+      checkT3Health: async () => true,
+      withReadSession: fn => fn('test-token'),
+      sendText: async (_reply, text) => {
+        sentTexts.push(text);
+        return { id: `m-${sentTexts.length}` };
+      },
+      getThreadProjectionImpl: async () => ({
+        runs: [
+          { id: 'run-done-legacy', userMessageId: 'qq-message:k-legacy', status: 'completed' },
+          ...(run1Finished && steerKey
+            ? [{ id: 'run-followup-2', userMessageId: `qq-message:${steerKey}`, status: 'running' }]
+            : []),
+        ],
+        turnItems: [
+          {
+            id: 'item-legacy',
+            runId: 'run-done-legacy',
+            type: 'assistant_message',
+            status: 'completed',
+            text: '旧消息已送达',
+          },
+        ],
+      }),
+      dispatchMessageImpl: async (_origin, _token, msg) => {
+        dispatchNum++;
+        assert.equal(msg.mode, 'steer');
+        if (dispatchNum === 1) {
+          return { runId: 'run-live-1', sequence: 10, delivery: 'started' };
+        }
+        steerKey = msg.key;
+        return { runId: 'run-live-1', sequence: 11, delivery: 'steered' };
+      },
+      readReplyImpl: async (_origin, _token, _threadId, runId, opts = {}) => {
+        observedRunIds.push(runId);
+        const now = new Date().toISOString();
+        if (runId === 'run-live-1') {
+          // Wait past slowTaskNoticeMs (25ms) in C2C to verify slow-task bubble is suppressed
+          await new Promise(r => setTimeout(r, 45));
+          await new Promise<void>(r => {
+            releaseRun1 = r;
+          });
+          run1Finished = true;
+          await opts.onMessage?.({ id: 'item-live-1', text: '第一轮答复', updatedAt: now });
+          return { body: '第一轮答复', status: 'completed', completedAt: now, lastBodyAt: Date.now(), backgroundTaskIds: [] };
+        }
+        await opts.onMessage?.({ id: 'item-fu-2', text: '未读 steer 续跑答复', updatedAt: now });
+        return { body: '未读 steer 续跑答复', status: 'completed', completedAt: now, lastBodyAt: Date.now(), backgroundTaskIds: [] };
+      },
+    },
+  );
+
+  const addr = runtime.server!.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // Wait for startup pre-check to mark both old runs delivered without calling observeRun
+    for (
+      let i = 0;
+      i < 40 &&
+      (!existsSync(join(stateDir, digest('run-pruned') + '.delivered')) ||
+        !existsSync(join(stateDir, digest('run-done-legacy') + '.delivered')));
+      i++
+    ) {
+      await new Promise(r => setTimeout(r, 20));
+    }
+    assert.ok(existsSync(join(stateDir, digest('run-pruned') + '.delivered')));
+    assert.ok(existsSync(join(stateDir, digest('run-done-legacy') + '.delivered')));
+    assert.deepEqual(observedRunIds, []);
+
+    // Send first C2C message -> starts run-live-1
+    await fetch(`${baseUrl}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer secret-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        t: 'C2C_MESSAGE_CREATE',
+        d: { id: 'msg-s1', content: '咕嘎', author: { user_openid: 'U_STEER' } },
+      }),
+    });
+    for (let i = 0; i < 40 && !releaseRun1; i++) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.ok(releaseRun1);
+
+    // Send second C2C message while run-live-1 is active -> steers run-live-1 without queued notice
+    await fetch(`${baseUrl}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer secret-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        t: 'C2C_MESSAGE_CREATE',
+        d: { id: 'msg-s2', content: 'dengx', author: { user_openid: 'U_STEER' } },
+      }),
+    });
+    for (let i = 0; i < 40 && dispatchNum < 2; i++) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.equal(dispatchNum, 2);
+
+    // Release run-live-1 -> triggers delivery of run-live-1 AND automatic observation of unread-steer follow-up run-followup-2
+    releaseRun1();
+    for (let i = 0; i < 60 && !sentTexts.includes('未读 steer 续跑答复'); i++) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+
+    assert.deepEqual(observedRunIds, ['run-live-1', 'run-followup-2']);
+    assert.equal(sentTexts.some(t => t.includes('已加入队列')), false);
+    assert.equal(sentTexts.some(t => t.includes('任务处理中')), false);
+    assert.deepEqual(sentTexts, ['第一轮答复', '未读 steer 续跑答复']);
+  } finally {
+    await runtime.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

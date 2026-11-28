@@ -19,9 +19,40 @@ const MAX_CONSECUTIVE_WS_FAILURES = 10;
 const DEFAULT_WS_PING_INTERVAL_MS = 30_000;
 const DEFAULT_WS_MAX_MISSED_PONGS = 2;
 
+type ProjectionRun = {
+  id: string;
+  userMessageId?: string;
+  status?: string;
+  steerWhenReadyRunId?: string | null;
+};
+
+type ProjectionTurnItem = {
+  id?: string;
+  messageId?: string;
+  runId?: string | null;
+  type?: string;
+  status?: string;
+  text?: string;
+  inputIntent?: string;
+};
+
 type Projection = {
-  runs: { id: string; userMessageId?: string }[];
-  turnItems: { messageId?: string; runId?: string | null }[];
+  runs: ProjectionRun[];
+  turnItems: ProjectionTurnItem[];
+};
+
+export type ThreadProjectionSummary = {
+  runs: ProjectionRun[];
+  turnItems: ProjectionTurnItem[];
+};
+
+export type DispatchDeliveryKind = 'started' | 'steered' | 'queued';
+
+export type DispatchMessageResult = {
+  runId: string;
+  sequence: number;
+  delivery: DispatchDeliveryKind;
+  steerWhenReadyRunId?: string;
 };
 
 export type ThreadCheckpoint = {
@@ -199,11 +230,24 @@ function sendRpc<T>(socket: WebSocket, tag: string, payload: object, id: string)
   });
 }
 
+function isSteerRejectionError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  return /cannot be steered|No running provider turn|active provider session for steering|Provider session .* is not active|Commands must run as a separate turn|Wait for (?:context compaction|sign-out) to finish before steering|active_steering|interrupt_restart_steering|current turn is not running yet/i.test(
+    msg,
+  );
+}
+
 export async function dispatchMessage(
   origin: string,
   token: string,
-  message: { threadId: string; key: string; text: string; attachments: NativeAttachment[] },
-): Promise<{ runId: string; sequence: number }> {
+  message: {
+    threadId: string;
+    key: string;
+    text: string;
+    attachments: NativeAttachment[];
+    mode?: 'steer' | 'queue';
+  },
+): Promise<DispatchMessageResult> {
   const socket = openT3Socket(origin, token);
   // Keep a baseline no-op error handler so ws never triggers uncaught EventEmitter 'error' during teardown
   const ignoreLateError = () => {};
@@ -222,39 +266,109 @@ export async function dispatchMessage(
       socket.once('open', onOpen);
       socket.once('error', onError);
     });
+    let rpcSeq = 0;
+    const nextId = () => String(++rpcSeq);
     const messageId = `qq-message:${message.key}`;
-    const { sequence } = await sendRpc<{ sequence: number }>(
-      socket,
-      'orchestration.dispatchCommand',
-      {
-        type: 'message.dispatch',
-        commandId: `qq:${message.key}`,
-        threadId: message.threadId,
-        messageId,
-        text: message.text,
-        attachments: message.attachments,
-        createdBy: 'user',
-        creationSource: 'server',
-        dispatchMode: { type: 'queue_after_active' },
-      },
-      '1',
-    );
+    const preferSteer = (message.mode ?? 'steer') === 'steer';
+    let sequence: number;
+    if (preferSteer) {
+      try {
+        ({ sequence } = await sendRpc<{ sequence: number }>(
+          socket,
+          'orchestration.dispatchCommand',
+          {
+            type: 'message.dispatch',
+            commandId: `qq:${message.key}`,
+            threadId: message.threadId,
+            messageId,
+            text: message.text,
+            attachments: message.attachments,
+            createdBy: 'user',
+            creationSource: 'server',
+            deliveryIntent: 'steer',
+            dispatchMode: { type: 'start_immediately' },
+          },
+          nextId(),
+        ));
+      } catch (steerError) {
+        if (!isSteerRejectionError(steerError)) throw steerError;
+        ({ sequence } = await sendRpc<{ sequence: number }>(
+          socket,
+          'orchestration.dispatchCommand',
+          {
+            type: 'message.dispatch',
+            commandId: `qq:${message.key}:queue`,
+            threadId: message.threadId,
+            messageId,
+            text: message.text,
+            attachments: message.attachments,
+            createdBy: 'user',
+            creationSource: 'server',
+            dispatchMode: { type: 'queue_after_active' },
+          },
+          nextId(),
+        ));
+      }
+    } else {
+      ({ sequence } = await sendRpc<{ sequence: number }>(
+        socket,
+        'orchestration.dispatchCommand',
+        {
+          type: 'message.dispatch',
+          commandId: `qq:${message.key}`,
+          threadId: message.threadId,
+          messageId,
+          text: message.text,
+          attachments: message.attachments,
+          createdBy: 'user',
+          creationSource: 'server',
+          dispatchMode: { type: 'queue_after_active' },
+        },
+        nextId(),
+      ));
+    }
     const projection = await sendRpc<Projection>(
       socket,
       'orchestration.getThreadProjection',
       { threadId: message.threadId },
-      '2',
+      nextId(),
     );
-    const runId =
-      projection.runs.find(run => run.userMessageId === messageId)?.id ??
-      projection.turnItems.find(item => item.messageId === messageId)?.runId;
-    if (!runId) {
-      throw new Error('T3 committed the QQ message but returned no matching run');
+    const ownRun = projection.runs.find(run => run.userMessageId === messageId);
+    if (ownRun) {
+      const delivery: DispatchDeliveryKind = ownRun.status === 'queued' ? 'queued' : 'started';
+      return {
+        runId: ownRun.id,
+        sequence,
+        delivery,
+        ...(ownRun.steerWhenReadyRunId ? { steerWhenReadyRunId: ownRun.steerWhenReadyRunId } : {}),
+      };
     }
-    return { runId, sequence };
+    const steeredItem = projection.turnItems.find(item => item.messageId === messageId && item.runId);
+    if (steeredItem?.runId) {
+      return {
+        runId: steeredItem.runId,
+        sequence,
+        delivery: 'steered',
+      };
+    }
+    throw new Error('T3 committed the QQ message but returned no matching run');
   } finally {
     socket.close();
   }
+}
+
+export async function getThreadProjectionSummary(
+  origin: string,
+  token: string,
+  threadId: string,
+): Promise<ThreadProjectionSummary> {
+  return withT3Socket(origin, token, async rpc => {
+    const proj = await rpc<Partial<Projection>>('orchestration.getThreadProjection', { threadId });
+    return {
+      runs: Array.isArray(proj?.runs) ? proj.runs : [],
+      turnItems: Array.isArray(proj?.turnItems) ? proj.turnItems : [],
+    };
+  });
 }
 
 export function planCheckpointRollback(
@@ -609,6 +723,7 @@ export async function readReply(
     lifetimeMs?: number;
     pingIntervalMs?: number;
     maxMissedPongs?: number;
+    abortIfMissingInSnapshot?: boolean;
     signal?: AbortSignal;
     onMessage?: (item: ReplyMessage) => Promise<void>;
     onUpdate?: (item: ReplyMessage) => void;
@@ -629,6 +744,8 @@ export async function readReply(
   const pendingSubagents = new Set<string>();
   let cursor = options.afterSequence;
   let final: RunState | undefined;
+  let sawSnapshot = false;
+  let runSeenInStream = false;
   const scheduled = new Set<string>();
   let delivery = Promise.resolve();
   let deliveryError: unknown;
@@ -701,6 +818,7 @@ export async function readReply(
   };
 
   const keepRun = (run: RunState) => {
+    if (run.id === runId) runSeenInStream = true;
     if (final || run.id !== runId || !TERMINAL_RUN_STATUSES.has(run.status)) return;
     final = run;
     options.onTerminal?.(run);
@@ -708,15 +826,27 @@ export async function readReply(
 
   const apply = (item: StreamItem) => {
     if (item.kind === 'snapshot') {
+      sawSnapshot = true;
       const sortedItems = [...item.projection.turnItems].sort((a, b) => a.ordinal - b.ordinal);
-      sortedItems.forEach(keepItem);
+      sortedItems.forEach(turnItem => {
+        if (turnItem.runId === runId) runSeenInStream = true;
+        keepItem(turnItem);
+      });
       item.projection.runs.forEach(keepRun);
       cursor = Math.max(cursor ?? 0, item.snapshotSequence);
     } else if (item.kind === 'event') {
       const event = item.event;
-      if (event.type === 'turn-item.updated') keepItem(event.payload);
+      if (event.type === 'turn-item.updated') {
+        if (event.payload.runId === runId) runSeenInStream = true;
+        keepItem(event.payload);
+      }
       if (event.type === 'run.updated') keepRun(event.payload);
       cursor = Math.max(cursor ?? 0, item.sequence);
+    } else if (item.kind === 'synchronized') {
+      if (options.abortIfMissingInSnapshot && sawSnapshot && !runSeenInStream && !final) {
+        final = { id: runId, status: 'missing', completedAt: null };
+        options.onTerminal?.(final);
+      }
     }
   };
 

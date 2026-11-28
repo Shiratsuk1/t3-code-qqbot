@@ -31,7 +31,8 @@ test('dispatchMessage and readReply stream text and exclude foreground completed
       if (msg._tag === 'Request' && msg.tag === 'orchestration.dispatchCommand') {
         dispatchCount++;
         assert.equal(msg.payload.type, 'message.dispatch');
-        assert.equal(msg.payload.dispatchMode.type, 'queue_after_active');
+        assert.equal(msg.payload.deliveryIntent, 'steer');
+        assert.equal(msg.payload.dispatchMode.type, 'start_immediately');
         socket.send(
           JSON.stringify({
             _tag: 'Exit',
@@ -47,7 +48,7 @@ test('dispatchMessage and readReply stream text and exclude foreground completed
             exit: {
               _tag: 'Success',
               value: {
-                runs: [{ id: 'run-1', userMessageId: 'qq-message:key-1' }],
+                runs: [{ id: 'run-1', userMessageId: 'qq-message:key-1', status: 'running' }],
                 turnItems: [],
               },
             },
@@ -171,7 +172,7 @@ test('dispatchMessage and readReply stream text and exclude foreground completed
     });
     assert.equal(lastAuth, 'Bearer tok-123');
     assert.equal(dispatchCount, 1);
-    assert.deepEqual(dispatched, { runId: 'run-1', sequence: 10 });
+    assert.deepEqual(dispatched, { runId: 'run-1', sequence: 10, delivery: 'started' });
 
     const updates: string[] = [];
     const completed: string[] = [];
@@ -940,6 +941,190 @@ test('readReply detects half-open WebSocket via missed ping/pong and reconnects 
     halfOpenSocket?.destroy();
     wss.close();
     server.closeAllConnections?.();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test('dispatchMessage reports steered/parked/fallback-queued outcomes accurately', async () => {
+  const server = createServer();
+  const wss = new WebSocketServer({ server });
+  const seenPayloads: any[] = [];
+  let scenario: 'steered' | 'parked' | 'fallback_queue' = 'steered';
+
+  wss.on('connection', socket => {
+    socket.on('message', raw => {
+      const msg = JSON.parse(raw.toString());
+      if (msg._tag === 'Request' && msg.tag === 'orchestration.dispatchCommand') {
+        seenPayloads.push(msg.payload);
+        if (scenario === 'fallback_queue' && msg.payload.deliveryIntent === 'steer') {
+          socket.send(
+            JSON.stringify({
+              _tag: 'Exit',
+              requestId: msg.id,
+              exit: {
+                _tag: 'Failure',
+                cause: [{ _tag: 'Fail', error: { message: 'Target run run-active is waiting and cannot be steered.' } }],
+              },
+            }),
+          );
+          return;
+        }
+        socket.send(
+          JSON.stringify({
+            _tag: 'Exit',
+            requestId: msg.id,
+            exit: { _tag: 'Success', value: { sequence: seenPayloads.length * 10 } },
+          }),
+        );
+      } else if (msg._tag === 'Request' && msg.tag === 'orchestration.getThreadProjection') {
+        if (scenario === 'steered') {
+          socket.send(
+            JSON.stringify({
+              _tag: 'Exit',
+              requestId: msg.id,
+              exit: {
+                _tag: 'Success',
+                value: {
+                  runs: [{ id: 'run-active', userMessageId: 'qq-message:prev', status: 'running' }],
+                  turnItems: [{ id: 'ui-2', messageId: 'qq-message:k-steer', runId: 'run-active', inputIntent: 'steer' }],
+                },
+              },
+            }),
+          );
+        } else if (scenario === 'parked') {
+          socket.send(
+            JSON.stringify({
+              _tag: 'Exit',
+              requestId: msg.id,
+              exit: {
+                _tag: 'Success',
+                value: {
+                  runs: [
+                    { id: 'run-active', userMessageId: 'qq-message:prev', status: 'starting' },
+                    {
+                      id: 'run-parked',
+                      userMessageId: 'qq-message:k-park',
+                      status: 'queued',
+                      steerWhenReadyRunId: 'run-active',
+                    },
+                  ],
+                  turnItems: [],
+                },
+              },
+            }),
+          );
+        } else {
+          socket.send(
+            JSON.stringify({
+              _tag: 'Exit',
+              requestId: msg.id,
+              exit: {
+                _tag: 'Success',
+                value: {
+                  runs: [
+                    { id: 'run-active', userMessageId: 'qq-message:prev', status: 'waiting' },
+                    { id: 'run-queued-fb', userMessageId: 'qq-message:k-fb', status: 'queued' },
+                  ],
+                  turnItems: [],
+                },
+              },
+            }),
+          );
+        }
+      }
+    });
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const origin = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    scenario = 'steered';
+    const rSteer = await dispatchMessage(origin, 'tok', {
+      threadId: 't1',
+      key: 'k-steer',
+      text: '改用 Python',
+      attachments: [],
+    });
+    assert.deepEqual(rSteer, { runId: 'run-active', sequence: 10, delivery: 'steered' });
+
+    scenario = 'parked';
+    const rPark = await dispatchMessage(origin, 'tok', {
+      threadId: 't1',
+      key: 'k-park',
+      text: '顺便加单测',
+      attachments: [],
+    });
+    assert.deepEqual(rPark, {
+      runId: 'run-parked',
+      sequence: 20,
+      delivery: 'queued',
+      steerWhenReadyRunId: 'run-active',
+    });
+
+    scenario = 'fallback_queue';
+    const rFb = await dispatchMessage(origin, 'tok', {
+      threadId: 't1',
+      key: 'k-fb',
+      text: '等下再做这个',
+      attachments: [],
+    });
+    assert.deepEqual(rFb, { runId: 'run-queued-fb', sequence: 40, delivery: 'queued' });
+    assert.equal(seenPayloads[2]?.deliveryIntent, 'steer');
+    assert.equal(seenPayloads[3]?.dispatchMode?.type, 'queue_after_active');
+    assert.equal(seenPayloads[3]?.commandId, 'qq:k-fb:queue');
+  } finally {
+    wss.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test('readReply resolves as missing on synchronized snapshot when abortIfMissingInSnapshot is enabled', async () => {
+  const server = createServer();
+  const wss = new WebSocketServer({ server });
+
+  wss.on('connection', socket => {
+    socket.on('message', raw => {
+      const msg = JSON.parse(raw.toString());
+      if (msg._tag === 'Request' && msg.tag === 'orchestration.subscribeThread') {
+        socket.send(
+          JSON.stringify({
+            _tag: 'Chunk',
+            requestId: msg.id,
+            values: [
+              {
+                kind: 'snapshot',
+                snapshotSequence: 90,
+                projection: {
+                  runs: [{ id: 'run-newer', status: 'completed', completedAt: new Date().toISOString() }],
+                  turnItems: [],
+                },
+              },
+              { kind: 'synchronized' },
+            ],
+          }),
+        );
+      }
+    });
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const origin = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const reply = await readReply(origin, 'tok', 't-old', 'run-pruned', {
+      afterSequence: 10,
+      abortIfMissingInSnapshot: true,
+      lifetimeMs: 5_000,
+    });
+    assert.equal(reply.status, 'missing');
+    assert.equal(reply.body, '');
+  } finally {
+    wss.close();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
