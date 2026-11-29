@@ -1135,7 +1135,15 @@ test('bridge serializes inbound dispatch per scope, accepts pure-quote & unknown
     });
     await Promise.all([p1, p2]);
 
-    for (let i = 0; i < 40 && dispatchedTexts.length < 2; i++) {
+    for (
+      let i = 0;
+      i < 80 &&
+      (dispatchedTexts.length < 2 ||
+        !sentTexts.some(t => t.includes('已加入队列，等待当前任务完成')) ||
+        !releaseRun1 ||
+        !releaseRun2);
+      i++
+    ) {
       await new Promise(r => setTimeout(r, 15));
     }
     assert.deepEqual(dispatchedTexts, ['[引用消息] 纯引用第一条', '第二条文本']);
