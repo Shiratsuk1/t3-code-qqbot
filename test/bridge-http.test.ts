@@ -17,7 +17,6 @@ import {
   UPDATE_RESTART_NOTICE_FILE,
 } from '../src/bridge.ts';
 import { APP_VERSION, parseConfig } from '../src/config.ts';
-import type { Observer } from '../src/observe.ts';
 import { AttachmentError, digest } from '../src/protocol.ts';
 
 test('bridge HTTP server enforces auth, validates events, and accepts bound scopes', async () => {
@@ -939,7 +938,7 @@ test('observeRun closes orphan bubble with plain Markdown or minimal DONE when n
   }
 });
 
-test('startup recovery scans unfinished .run.json, live=false falls back on expired msg_id and awaits relayBackground', async () => {
+test('startup recovery relays the main thread follow-up without forwarding raw or unrelated replies', async () => {
   const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-recover-'));
   const stateDir = join(dir, 'state');
   await mkdir(stateDir, { recursive: true });
@@ -969,6 +968,8 @@ test('startup recovery scans unfinished .run.json, live=false falls back on expi
   );
 
   const delivered: { msgId?: string; text: string }[] = [];
+  let parentProjectionReads = 0;
+  let checkedReceiptWhilePending = false;
   const runtime = await createBridgeRuntime(
     config,
     { appId: 'app-1', appSecret: 'sec-1', bridgeSecret: 'secret-token' },
@@ -977,24 +978,38 @@ test('startup recovery scans unfinished .run.json, live=false falls back on expi
       attachFileLogger: false,
       autoRecoverOnStartup: true,
       withReadSession: fn => fn('test-token'),
-      observerImpl: {
-        read: async () => ({
-          items: [
+      getThreadProjectionImpl: async () => {
+        const pending = ++parentProjectionReads <= 2;
+        if (parentProjectionReads === 2) {
+          checkedReceiptWhilePending = true;
+          assert.equal(existsSync(join(stateDir, digest('run-startup-1') + '.delivered')), false);
+        }
+        return {
+          runs: [
+            { id: 'run-startup-1', status: 'completed' },
+            { id: 'run-follow-up', status: 'completed' },
+            { id: 'run-unrelated', status: 'completed' },
+          ],
+          turnItems: [
+            { id: 'bg-item-1', type: 'subagent', runId: 'run-startup-1', status: 'completed', text: '子任务原文' },
+          ],
+          messages: [
+            { runId: 'run-unrelated', delegatedCompletion: { parentRunId: 'different-run', taskIds: ['other-task'] } },
+            ...(pending ? [] : [
+              { runId: 'run-follow-up', delegatedCompletion: { parentRunId: 'run-startup-1', taskIds: ['bg-task-1'] } },
+            ]),
+          ],
+          subagents: [
             {
-              itemId: 'bg-item-1',
-              type: 'subagent',
+              id: 'bg-task-1',
+              origin: 'app_owned',
               runId: 'run-startup-1',
               status: 'completed',
-              title: '子任务A',
-              position: 1,
-              text: '后台执行完毕',
+              completionDelivery: { state: pending ? 'claimed' : 'delivered' },
             },
           ],
-          recentRuns: [],
-          thread: { pendingRequestCount: 0 },
-        }),
-        close: async () => {},
-      } as unknown as Observer,
+        };
+      },
       sendText: async (reply, text) => {
         if (reply.msgId === 'EXPIRED_MSG') {
           throw new ApiError('msg_id expired', 400, '/v2/users/U_REC/messages', 40034005, 'msg_id expired');
@@ -1002,31 +1017,33 @@ test('startup recovery scans unfinished .run.json, live=false falls back on expi
         delivered.push({ msgId: reply.msgId, text });
         return { id: `ok-${delivered.length}` };
       },
-      readReplyImpl: async (_origin, _token, _threadId, _runId, opts = {}) => {
+      readReplyImpl: async (_origin, _token, _threadId, runId, opts = {}) => {
+        assert.ok(runId === 'run-startup-1' || runId === 'run-follow-up');
+        const body = runId === 'run-startup-1' ? '恢复的主回复' : '主会话汇总子任务结果';
         const now = new Date().toISOString();
-        await opts.onMessage?.({ id: 'item-rec', text: '恢复的主回复', updatedAt: now });
+        await opts.onMessage?.({ id: `item:${runId}`, text: body, updatedAt: now });
         return {
-          body: '恢复的主回复',
+          body,
           status: 'completed',
           completedAt: now,
           lastBodyAt: Date.now(),
-          backgroundTaskIds: ['bg-item-1'],
+          backgroundTaskIds: [],
         };
       },
     },
   );
 
   try {
-    // Wait for async startup recovery (including awaited relayBackground and run-level receipt write) to finish
     const runDeliveredPath = join(stateDir, digest('run-startup-1') + '.delivered');
-    for (let i = 0; i < 40 && (delivered.length < 2 || !existsSync(runDeliveredPath)); i++) {
+    for (let i = 0; i < 120 && (delivered.length < 2 || !existsSync(runDeliveredPath)); i++) {
       await new Promise(r => setTimeout(r, 25));
     }
     assert.equal(delivered.length, 2);
     assert.equal(delivered[0].msgId, undefined);
     assert.equal(delivered[0].text, '恢复的主回复');
     assert.equal(delivered[1].msgId, undefined);
-    assert.match(delivered[1].text, /子任务A · completed\n后台执行完毕/);
+    assert.equal(delivered[1].text, '主会话汇总子任务结果');
+    assert.ok(checkedReceiptWhilePending);
     assert.ok(existsSync(runDeliveredPath));
   } finally {
     await runtime.close();

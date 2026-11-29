@@ -689,6 +689,17 @@ export async function createBridgeRuntime(
           token => getThreadProjectionFn(config.t3.origin, token, threadId),
         );
 
+  const withReplyReadSession =
+    options.withReadSession ??
+    (<T>(fn: (token: string) => Promise<T>) =>
+      t3Cli.withSession({ scopes: ['orchestration:read'], ttl: '45m', label: 'T3 QQBot reply' }, fn));
+
+  const hasRunReceipt = (runId: string) =>
+    readFile(join(root, digest(runId) + '.delivered')).then(
+      () => true,
+      error => ((error as NodeJS.ErrnoException).code === 'ENOENT' ? false : Promise.reject(error)),
+    );
+
   function enqueueScopeDispatch<T>(scopeHash: string, fn: () => Promise<T>): Promise<T> {
     const prev = scopeDispatchQueues.get(scopeHash) ?? Promise.resolve();
     const run = prev.then(fn, fn);
@@ -871,107 +882,59 @@ export async function createBridgeRuntime(
       },
     });
 
-  async function relayBackground(
+  function delegatedReplies(projection: ThreadProjectionSummary, runId: string) {
+    return new Set(
+      projection.messages
+        ?.filter(message => message.runId && message.runId !== runId && message.delegatedCompletion?.parentRunId === runId)
+        .map(message => message.runId!),
+    );
+  }
+
+  function hasPendingDelegatedReplies(projection: ThreadProjectionSummary, runId: string) {
+    return projection.subagents?.some(task =>
+      task.runId === runId &&
+      task.origin === 'app_owned' &&
+      (!task.completionDelivery
+        ? !TERMINAL_RUN_STATUSES.has(task.status)
+        : ['pending', 'claimed'].includes(task.completionDelivery.state)),
+    ) ?? false;
+  }
+
+  async function relayDelegatedReplies(
+    key: string,
+    reply: ReplyAddress,
     threadId: string,
     runId: string,
-    taskIds: string[],
-    reply: ReplyAddress,
-    live = true,
+    live: boolean,
   ): Promise<void> {
-    const settled = await Promise.allSettled(
-      taskIds.map(async itemId => {
-        const receipt = join(root, digest(`bg\0${runId}\0${itemId}`) + '.delivered');
-        const alreadySent = await readFile(receipt).then(
-          () => true,
-          error => ((error as NodeJS.ErrnoException).code === 'ENOENT' ? false : Promise.reject(error)),
-        );
-        if (alreadySent) return '';
-
-        for (let attempt = 0; attempt < 720; attempt++) {
-          if (shutdownController.signal.aborted) return '';
-          try {
-            const item = (await observer.read(threadId, 'activity', itemId)).items.find(v => v.itemId === itemId);
-            if (!item || item.type !== 'subagent' || item.runId !== runId) return '';
-            if (TERMINAL_RUN_STATUSES.has(item.status)) {
-              const summary = sanitizeOutboundWithFallback(
-                `${item.title ?? '后台任务'} · ${item.status}\n${item.text?.trim() ?? ''}`.trim(),
-              );
-              const target = (
-                config.bridge.proactiveBackgroundReports
-                  ? { scope: reply.scope, targetId: reply.targetId }
-                  : reply
-              ) as ReplyAddress;
-              const chunks = splitMarkdownChunks(summary, config.bridge.maxMessageChars);
-              for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
-                const chunk = chunks[chunkIndex];
-                let delivered = false;
-                if (chunkIndex === 0 && live && reply.scope === 'c2c' && config.bridge.enableStreaming && reply.msgId) {
-                  const bgApi = new ReplyStreamApi(
-                    streamClient,
-                    sharedTokenManager,
-                    'bg',
-                    runId,
-                    itemId,
-                    timing,
-                    options.sendC2CStreamMessage,
-                  );
-                  const bgSession = new StreamSession(bgApi, {
-                    openid: reply.targetId,
-                    msgId: reply.msgId,
-                    creds: { appId: credentials.appId, clientSecret: credentials.appSecret },
-                    logger: {
-                      info: () => {},
-                      error: (message: string, ...args: unknown[]) => {
-                        const extra = args.length > 0 ? ' ' + args.map(arg => formatQQApiError(arg)).join(' ') : '';
-                        console.warn('QQ background stream error', runId, itemId, `${message}${extra}`.trim());
-                      },
-                    },
-                  });
-                  try {
-                    const internal = bgSession as unknown as StreamSessionInternal;
-                    internal.pendingText = chunk;
-                    const sent = await bgSession.complete();
-                    if (sent?.id) {
-                      delivered = true;
-                    }
-                  } catch (streamError) {
-                    console.warn(
-                      'QQ background stream delivery failed, falling back to normal text',
-                      runId,
-                      itemId,
-                      formatQQApiError(streamError),
-                    );
-                  } finally {
-                    bgSession.cancel();
-                  }
-                }
-                if (!delivered) {
-                  await sendText(target, chunk);
-                }
-              }
-              await writeFile(receipt, '1', { mode: 0o600 });
-              console.info('QQ background report delivered', runId, itemId);
-              return summary;
-            }
-          } catch (error) {
-            console.warn(
-              'QQ background poll retry',
-              runId,
-              itemId,
-              error instanceof Error ? error.message : String(error),
-            );
-          }
-          await sleep(5000, undefined, { signal: shutdownController.signal }).catch(() => {});
+    const deadline = Date.now() + 40 * 60_000;
+    const handled = new Set<string>();
+    await withReplyReadSession(async token => {
+      while (!shutdownController.signal.aborted && Date.now() < deadline) {
+        let projection: ThreadProjectionSummary;
+        try {
+          projection = await getThreadProjectionFn(config.t3.origin, token, threadId);
+        } catch (error) {
+          console.warn('T3 delegated reply projection retry', runId, error instanceof Error ? error.message : String(error));
+          await sleep(1000, undefined, { signal: shutdownController.signal }).catch(() => {});
+          continue;
         }
-        throw new Error(`T3 background report observation expired (${itemId})`);
-      }),
-    );
-
-    for (const outcome of settled) {
-      if (outcome.status === 'rejected') {
-        console.error('QQ background task relay error', runId, outcome.reason?.message ?? String(outcome.reason));
+        let observedReply = false;
+        for (const followUpRunId of delegatedReplies(projection, runId)) {
+          if (handled.has(followUpRunId)) continue;
+          handled.add(followUpRunId);
+          if (await hasRunReceipt(followUpRunId)) continue;
+          console.info('Observing T3 delegated completion reply', runId, followUpRunId);
+          await observeRunInternal(key, reply, threadId, followUpRunId, undefined, live, undefined, undefined, true);
+          observedReply = true;
+        }
+        // Refresh after sending a reply. T3 may have started another completion generation in the meantime.
+        if (observedReply) continue;
+        if (!hasPendingDelegatedReplies(projection, runId)) return;
+        await sleep(1000, undefined, { signal: shutdownController.signal }).catch(() => {});
       }
-    }
+      throw new Error('T3 delegated reply observation ended before completion');
+    });
   }
 
   async function observeRunInternal(
@@ -983,6 +946,7 @@ export async function createBridgeRuntime(
     live = true,
     emptyCompletedNotice?: string,
     steerWhenReadyRunId?: string,
+    delegatedReply = false,
   ): Promise<{ promotedToRunId?: string }> {
     const existingObservation = activeObservedRuns.get(runId);
     if (existingObservation) {
@@ -1025,7 +989,7 @@ export async function createBridgeRuntime(
       try {
         return await sendText(reply, content);
       } catch (error) {
-        if (!live && isExpiredPassiveReplyError(error)) {
+        if ((!live || delegatedReply) && isExpiredPassiveReplyError(error)) {
           if (config.bridge.proactiveBackgroundReports) {
             console.warn('QQ 被动回复 msg_id 已过期，自动降级为主动推送', key, runId);
             const proactiveTarget = { scope: reply.scope, targetId: reply.targetId } as unknown as ReplyAddress;
@@ -1327,11 +1291,6 @@ export async function createBridgeRuntime(
       }
     };
 
-    const withReadSession =
-      options.withReadSession ??
-      (<T>(fn: (token: string) => Promise<T>) =>
-        t3Cli.withSession({ scopes: ['orchestration:read'], ttl: '45m', label: 'T3 QQBot reply' }, fn));
-
     if (live && reply.scope !== 'c2c' && slowTaskNoticeMs > 0) {
       slowNoticeTimer = setTimeout(() => {
         slowNoticeTimer = undefined;
@@ -1346,10 +1305,10 @@ export async function createBridgeRuntime(
 
     let shouldAutoSettle = false;
     try {
-      const result = await withReadSession(token =>
+      const result = await withReplyReadSession(token =>
         readReplyFn(config.t3.origin, token, threadId, runId, {
           afterSequence: sequence,
-          abortIfMissingInSnapshot: !live,
+          abortIfMissingInSnapshot: !live || delegatedReply,
           signal: shutdownController.signal,
           onMessage: async item => {
             try {
@@ -1412,18 +1371,28 @@ export async function createBridgeRuntime(
           await sendNoticeWithRecoveryFallback(emptyCompletedNotice, 'empty-completed-notice');
         }
       }
-      if (result.status === 'completed' && result.backgroundTaskIds.length) {
-        const bgPromise = relayBackground(threadId, runId, result.backgroundTaskIds, reply, live).catch(error =>
-          console.error('QQ background report failed', runId, error instanceof Error ? error.message : String(error)),
-        );
-        if (!live) {
-          await bgPromise;
+      const runReceipt = join(root, digest(runId) + '.delivered');
+      const finishRun = () => writeFile(runReceipt, result.status, { mode: 0o600 });
+      const followDelegated = result.status === 'completed' && (
+        result.hasSubagents || result.backgroundTaskIds.length ||
+        (!live && (options.getThreadProjectionImpl || !options.readReplyImpl))
+      );
+      if (followDelegated) {
+        // Keep the originating run recoverable until the main thread's follow-up replies are delivered.
+        const completion = relayDelegatedReplies(key, reply, threadId, runId, live).then(finishRun);
+        if (live && !delegatedReply) {
+          void completion.catch(error =>
+            console.error('QQ delegated completion reply failed', runId, error instanceof Error ? error.message : String(error)),
+          );
+        } else {
+          await completion;
         }
+      } else {
+        await finishRun();
       }
-      // Write run-level completion receipt so startup auto-recovery will not re-observe finished runs
-      await writeFile(join(root, digest(runId) + '.delivered'), result.status, { mode: 0o600 }).catch(() => {});
       shouldAutoSettle =
         live &&
+        !delegatedReply &&
         Boolean(config.bridge.autoSettleThread) &&
         result.status === 'completed' &&
         !result.backgroundTaskIds.length;
@@ -2112,10 +2081,9 @@ export async function createBridgeRuntime(
               const assistantItems = runItems.filter(
                 item => item.type === 'assistant_message' && item.id && item.text?.trim(),
               );
-              const hasPendingSubagent = runItems.some(
-                item => item.type === 'subagent' && !TERMINAL_RUN_STATUSES.has(item.status ?? ''),
-              );
-              let allChunksAlreadyDelivered = assistantItems.length > 0 && !hasPendingSubagent;
+              const hasFollowUp = hasPendingDelegatedReplies(projection, record.runId) ||
+                delegatedReplies(projection, record.runId).size > 0;
+              let allChunksAlreadyDelivered = assistantItems.length > 0 && !hasFollowUp;
               if (allChunksAlreadyDelivered) {
                 for (const item of assistantItems) {
                   const chunks = splitMarkdownChunks(
@@ -2201,7 +2169,7 @@ export async function runBridgeCli(argv: string[] = process.argv.slice(2)): Prom
     if (record.runId !== runId) throw new Error('Recovery runId mismatch');
     const runtime = await createBridgeRuntime(config, credentials, { listen: false });
     try {
-      await runtime.observeRun(record.key, record.reply, record.thread, record.runId, record.sequence, false);
+      await runtime.observeRun(record.key, record.reply, record.thread, record.runId, undefined, false);
       console.info('Recovery completed for run', runId);
     } finally {
       await runtime.close();

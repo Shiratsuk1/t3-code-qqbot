@@ -39,12 +39,20 @@ type ProjectionTurnItem = {
 type Projection = {
   runs: ProjectionRun[];
   turnItems: ProjectionTurnItem[];
+  messages?: {
+    runId?: string | null;
+    delegatedCompletion?: { parentRunId: string; taskIds: string[] };
+  }[];
+  subagents?: {
+    id: string;
+    runId: string | null;
+    origin: string;
+    status: string;
+    completionDelivery?: { state: string } | null;
+  }[];
 };
 
-export type ThreadProjectionSummary = {
-  runs: ProjectionRun[];
-  turnItems: ProjectionTurnItem[];
-};
+export type ThreadProjectionSummary = Projection;
 
 export type DispatchDeliveryKind = 'started' | 'steered' | 'queued';
 
@@ -367,6 +375,8 @@ export async function getThreadProjectionSummary(
     return {
       runs: Array.isArray(proj?.runs) ? proj.runs : [],
       turnItems: Array.isArray(proj?.turnItems) ? proj.turnItems : [],
+      messages: proj?.messages,
+      subagents: proj?.subagents,
     };
   });
 }
@@ -735,6 +745,7 @@ export async function readReply(
   body: string;
   lastBodyAt: number;
   backgroundTaskIds: string[];
+  hasSubagents?: boolean;
 }> {
   const deadline = Date.now() + (options.lifetimeMs ?? DEFAULT_OBSERVE_LIFETIME_MS);
   const pingIntervalMs = options.pingIntervalMs ?? DEFAULT_WS_PING_INTERVAL_MS;
@@ -995,5 +1006,6 @@ export async function readReply(
       .join('\n\n'),
     lastBodyAt: messages.reduce((latest, item) => Math.max(latest, Date.parse(item.updatedAt)), 0),
     backgroundTaskIds: [...pendingSubagents],
+    hasSubagents: subagentStateById.size > 0,
   };
 }

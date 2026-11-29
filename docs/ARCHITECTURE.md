@@ -49,7 +49,7 @@ flowchart TB
 | 能力 | 原生命令 / 方法 | 关键细节 |
 |---|---|---|
 | 投递对话消息 | `message.dispatch` | 默认以 `deliveryIntent: 'steer'` + `dispatchMode: { type: 'start_immediately' }` 立即响应或插话引导（steer）当前活跃轮次，若当前状态/供应商不可 steer 则自动回退 `queue_after_active`；支持原生 `attachments` 列表 |
-| 实时流订阅 | `orchestration.subscribeThread` | 监听增量文本流与运行终态，排除前台已完结子代理的后台任务误报 |
+| 实时流订阅 | `orchestration.subscribeThread` | 监听正文增量与运行终态。后台委派完成后，通过 T3 的 `delegatedCompletion.parentRunId` 关联主会话后续轮次，并将主会话回复投送到原 QQ 对话 |
 | 原地撤回（`/rewind`） | `checkpoint.rollback` | 默认仅撤回对话不改文件，加 `--files` 还原工作树；兼容第 0 轮回退时 run 被裁剪导致 `lastRunOrdinal` 归 `null` 的完成判定 |
 | 切换模型 / 思考强度 | `thread.model-selection.set`（`setThreadModelSelection`） | 结合 `orchestrator_capabilities`（含 `search` 兜底）解析简写、编号与跨 Provider 切换 |
 | 创建新会话（`/new`） | `thread.create`（`createNativeThread`） | 默认 `runtimeMode: 'full-access'`、`interactionMode: 'default'`，自动继承模型配置 |

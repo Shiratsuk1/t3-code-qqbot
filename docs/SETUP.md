@@ -378,7 +378,7 @@ t3-qqbot service uninstall
 |---|---|---|
 | `t3.home` | `$T3CODE_HOME` 或 `~/.t3` | 自定义 T3 Code 数据目录 |
 | `bridge.maxMessageChars` | `1600` | 单条 QQ 回复最大字符数（范围 `100`~`4000`，超出自动分段） |
-| `bridge.proactiveBackgroundReports` | `false` | 异步子任务超过 QQ 被动回复窗口时是否使用主动消息推送（需账号具备权限） |
+| `bridge.proactiveBackgroundReports` | `false` | 主会话处理后台任务结果后的回复超过 QQ 被动回复窗口时，是否改用主动推送（需账号具备权限） |
 | `bridge.autoSettleThread` | `false` | 每轮回复结束后自动通过原生 WebSocket `thread.settle` 收起 T3 侧边栏活跃状态（官方 T3 直接支持；不屏蔽手机完成推送） |
 | `bridge.enableSlashCommands` | `true` | 是否启用 QQ 聊天内斜杠指令面板（`/help`、`/model`、`/think`、`/provider`、`/new`、`/threads`、`/use`、`/rewind`、`/stop`、`/update` 等） |
 | `bridge.enableStreaming` | `true` | 私聊（C2C）是否启用实时流式回复；设为 `false` 时跳过 `stream_messages` 接口，直接通过普通消息一次性送达（已自动清洗 `t3-thread://` 等非公网协议链接） |
