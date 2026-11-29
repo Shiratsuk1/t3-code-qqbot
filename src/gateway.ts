@@ -1,4 +1,4 @@
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -174,6 +174,27 @@ export async function forwardToBridge(
   throw new Error('Bridge ingress retries exhausted');
 }
 
+const DEFAULT_GATEWAY_LOG_MAX_BYTES = 10 * 1024 * 1024;
+
+function rotateGatewayLogIfNeeded(logPath: string, maxBytes = DEFAULT_GATEWAY_LOG_MAX_BYTES): void {
+  try {
+    if (statSync(logPath).size < maxBytes) return;
+    try {
+      unlinkSync(`${logPath}.2`);
+    } catch {
+      // ignore ENOENT
+    }
+    try {
+      renameSync(`${logPath}.1`, `${logPath}.2`);
+    } catch {
+      // ignore ENOENT
+    }
+    renameSync(logPath, `${logPath}.1`);
+  } catch {
+    // ignore ENOENT / transient errors
+  }
+}
+
 export async function startGateway(
   config: ResolvedGatewayOnlyConfig,
   credentials: Credentials,
@@ -183,11 +204,17 @@ export async function startGateway(
   if (options.attachFileLogger !== false && config.stateDir) {
     await mkdir(config.stateDir, { recursive: true });
     const logPath = join(config.stateDir, 'gateway.log');
+    let writesSinceRotate = 0;
+    rotateGatewayLogIfNeeded(logPath);
     for (const level of ['info', 'warn', 'error'] as const) {
       const original = console[level].bind(console);
       originalConsole[level] = console[level];
       console[level] = (...parts: unknown[]) => {
         try {
+          if (++writesSinceRotate >= 50) {
+            writesSinceRotate = 0;
+            rotateGatewayLogIfNeeded(logPath);
+          }
           appendFileSync(
             logPath,
             `${new Date().toISOString()} [${level.toUpperCase()}] ${parts.map(String).join(' ')}\n`,

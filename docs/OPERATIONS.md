@@ -16,7 +16,8 @@ t3-qqbot service stop        # 停止任务并清理全部宿主与子进程
 t3-qqbot service uninstall   # 卸载开机自启并清理启动脚本
 ```
 
-### 日志位置
+### 日志位置与 QQ 一键导出（`/log`）
+- **QQ 内一键导出**：在已绑定的 QQ 对话中发送 `/log`（支持 `/log 300`、`/log error`、`/log bridge`、`/log gateway`、`/log service`、`/log text`），桥接会自动汇总运行态快照与 `bridge.log` / `gateway.log` / `service.log` 末尾日志、完成敏感凭据脱敏后以 `.txt` 文件形式直接回传，即使 T3 离线也可导出转发排查。
 - **Windows**：
   - `state\service.log`：监督进程与 `bridge` / `gateway` 合并带时间戳输出（超过 `10 MiB` 自动轮转保留 `.1` 与 `.2`，防止无限膨胀）；
   - `state\bridge.log`：桥接结构化日志与计时打点（`QQ_T3_TIMING`）；

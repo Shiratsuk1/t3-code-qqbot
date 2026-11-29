@@ -37,7 +37,7 @@ src/
   t3-ws.ts            T3 Code 原生 WebSocket 协议客户端（投递、流式订阅、模型切换、建线程、中断、收纳、原生 checkpoint.rollback）
   t3-cli.ts           跨平台 T3 CLI 自动解析（Windows t3.cmd Electron 包装 / 独立 t3.exe / Linux t3）与临时会话签发/吊销
   observe.ts          T3 MCP HTTP 客户端（会话自动续期、项目/线程读取、能力发现、原生附件上传）
-  slash-commands.ts   QQ 聊天内全套斜杠指令面板（/model /think /provider /new /threads /use /rewind /compact /status /tasks /cancel /update /help）
+  slash-commands.ts   QQ 聊天内全套斜杠指令面板（/model /think /provider /new /threads /use /rewind /compact /status /tasks /cancel /log /update /help）
   service.ts          跨平台守护服务管理（Windows wscript.exe 零窗口计划任务 + 旧 run-service.ps1 自动热迁移 / Linux systemd --user）
   publish.ts          出站媒体 MCP Server（qqbot_send_media，工作区路径安全禁闭 + OpenAPI /files 上传）
   menu.ts             交互式 init 安装向导与 config 配置菜单
@@ -49,7 +49,7 @@ scripts/
   build.mjs           esbuild 构建 dist/*.mjs、语法检查与 --package 双平台离线归档（.zip / .tar.gz）
   verify-live.mjs     面向本机真实 T3 Code Server 的无 Mock 端到端契约实证脚本（npm run verify:live）
   install-windows-task.ps1 / start-windows.ps1 / t3-code-qqbot.service  手工部署脚本模板
-test/                 13 套原生 node:test 单元测试套件（当前 92 项用例）
+test/                 13 套原生 node:test 单元测试套件（当前 94 项用例）
 docs/                 完整中文文档（SETUP.md / ARCHITECTURE.md / OPERATIONS.md）
 ```
 

@@ -4,6 +4,27 @@
 
 ---
 
+## [v1.2.7] — 2026-11-29
+
+### 新增与修复
+- **新增 `/log`（别名 `/logs`、`/日志`）一键诊断日志回传功能**：
+  - 用户在 QQ 中直接发送 `/log` 即可自动打包当前版本、安装形态、活跃会话/观测态快照以及 `bridge.log` / `gateway.log` / `service.log` 最近日志（支持跨轮转 `.1` 补齐、自动脱敏 `Bearer`/凭据/长 OpenID），并以 `.txt` 文件形式回传 QQ 便于直接转发排障；支持 `/log 300`、`/log error`、`/log bridge`、`/log text` 等组合参数，且即使 T3 离线也可用；若 QQ 文件上传受限则自动降级为精简文本摘要。
+  - 为 `gateway.log` 补齐 10 MiB 自动日志轮转（保留 `.1`/`.2`），与 `bridge.log` / `service.log` 保持一致。
+- **QQ 入站消息默认改为原生 `steer`（插话引导），彻底解决虚假排队提示与僵尸恢复泄漏**：
+  - `dispatchMessage` 默认以 `deliveryIntent: 'steer'` + `dispatchMode: { type: 'start_immediately' }` 派发，空闲时立即启动、活跃轮次运行中直接插话引导而非排队干等；遇到不支持 steer 的状态或供应商时自动无损回退一次 `queue_after_active`。
+  - 依据 T3 `orchestration.getThreadProjection` 真实派发结果区分 `started` / `steered` / `queued`（含 `steerWhenReadyRunId` 暂存晋升与未读 steer 自动续跑跟进），彻底淘汰易误报的本地计数器猜测，仅在真正排队时提示。
+  - 启动自动恢复改为按 `threadId` 预查 T3 投影，跳过已裁剪/缺失或全部分片已投递的旧记录；`readReply` 新增 `abortIfMissingInSnapshot` 防护，避免历史 `.run.json` 挂满 40 分钟泄漏连接。
+  - 慢任务提示「任务处理中，请稍候…」收敛为仅在无原生打字状态的群聊触发，私聊（C2C）保持「对方正在输入…」不刷屏。
+- **全链路流式、重连、鉴权与安全加固**：
+  - C2C 后台子任务汇报支持 Markdown 流式渲染（失败自动回退普通文本），并在恢复态跳过 live 流式；完善流式分片、围栏代码块跨片闭合/重开、首帧竞态与孤儿气泡兜底收口。
+  - 强化 `Observer` / `T3Cli` 临时会话生命周期与并发 401 续期、出站非公网链接与特殊 URI 净化、`readReply` 半开 WebSocket ping/pong 探活重连与乱序帧防护、`saveAttachment` 实时超时/信号中断与 `.part` 清理。
+  - 强化网关转发重试、斜杠指令校验与未知指令提示、CLI / `init` / `config` / `qr-login` / `service` 边界校验与 Windows 守护日志轮转。
+- **发布自动化与测试**：
+  - 新增 GitHub Actions OIDC Trusted Publishing 工作流（`.github/workflows/publish.yml`），发布 GitHub Release 自动无密钥同步 npm。
+  - 13 套单元测试套件扩展至 94 项用例全部通过。
+
+---
+
 ## [v1.2.6] — 2026-11-28
 
 ### 修复与增强

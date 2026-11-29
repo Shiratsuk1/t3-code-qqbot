@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -15,11 +16,14 @@ import {
   formatGitUpdateError,
   handleSelfUpdate,
   normalizeEffortValueForOption,
+  parseLogCommandArgs,
   parseRewindTurnsArg,
   parseSlashCommand,
   parseThinkingEffort,
   readActiveThreadOverride,
+  readLogTailLines,
   resolveModelFromInput,
+  sanitizeDiagnosticLogText,
   verifyTarballIntegrity,
   writeActiveThreadOverride,
 } from '../src/slash-commands.ts';
@@ -510,6 +514,141 @@ test('createSlashCommandHandler executes /model, /think, /provider, /status, /ne
     } finally {
       await new Promise<void>(r => registryServer.close(() => r()));
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('/log parses options, redacts secrets, reads rotated logs, delivers as file, cleans temp file, and falls back when upload fails', async () => {
+  assert.deepEqual(parseSlashCommand('/log'), { name: 'log', args: '' });
+  assert.deepEqual(parseSlashCommand('/logs 100 error'), { name: 'log', args: '100 error' });
+  assert.deepEqual(parseSlashCommand('/日志 bridge 50'), { name: 'log', args: 'bridge 50' });
+
+  assert.deepEqual(parseLogCommandArgs(''), { source: 'all', lines: 200, errorsOnly: false, textMode: false });
+  assert.deepEqual(parseLogCommandArgs('bridge 50 error'), {
+    source: 'bridge',
+    lines: 50,
+    errorsOnly: true,
+    textMode: false,
+  });
+  assert.deepEqual(parseLogCommandArgs('text 15'), { source: 'all', lines: 15, errorsOnly: false, textMode: true });
+  assert.ok(parseLogCommandArgs('bogus').error);
+
+  const redacted = sanitizeDiagnosticLogText(
+    'Authorization: Bearer secret_token_12345 {"appSecret":"my-sec"} QQ_BRIDGE_SECRET=xyz999 c2c:ABCDEF1234567890WXYZ',
+  );
+  assert.doesNotMatch(redacted, /secret_token_12345/);
+  assert.doesNotMatch(redacted, /my-sec/);
+  assert.doesNotMatch(redacted, /xyz999/);
+  assert.doesNotMatch(redacted, /ABCDEF1234567890WXYZ/);
+  assert.match(redacted, /Bearer \[REDACTED\]/);
+  assert.match(redacted, /c2c:ABCD\.\.\.WXYZ/);
+
+  const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-log-cmd-'));
+  const stateDir = join(dir, 'state');
+  await mkdir(stateDir, { recursive: true });
+  try {
+    // Seed rotated .1 + active bridge.log and gateway.log
+    await writeFile(join(stateDir, 'bridge.log.1'), '2026-11-29T00:00:01Z [INFO] rotated line 1\n2026-11-29T00:00:02Z [WARN] rotated warn 2\n');
+    await writeFile(
+      join(stateDir, 'bridge.log'),
+      '2026-11-29T00:01:00Z [INFO] T3 accepted k1 t1 run-1 steered Bearer tok_secret_abcdef\n2026-11-29T00:01:05Z [ERROR] QQ stream error httpStatus=400\n',
+    );
+    await writeFile(join(stateDir, 'gateway.log'), '2026-11-29T00:00:10Z [INFO] T3 QQBot gateway READY\n');
+
+    const tail = await readLogTailLines(join(stateDir, 'bridge.log'), 10);
+    assert.equal(tail.exists, true);
+    assert.equal(tail.lines.length, 4);
+    assert.match(tail.lines[0], /rotated line 1/);
+
+    const cfg = parseConfig(
+      {
+        stateDir,
+        t3: { origin: 'http://127.0.0.1:3773' },
+        bridge: { port: 18773 },
+        bindings: [{ scope: 'c2c:U1', workspace: dir, threadId: 'thread-log-1' }],
+      },
+      join(dir, 'config.json'),
+    );
+    const binding = cfg.bindings[0];
+
+    const sentFiles: { fileName: string; caption?: string; content: string; path: string }[] = [];
+    const textReplies: string[] = [];
+    const handler = createSlashCommandHandler({
+      config: cfg,
+      observer: {
+        call: async () => {
+          throw new Error('T3 offline should not block /log');
+        },
+        read: async () => {
+          throw new Error('T3 offline should not block /log');
+        },
+      } as unknown as Observer,
+      stateDir,
+      sendReply: async text => {
+        textReplies.push(text);
+      },
+      sendFile: async (filePath, fileName, caption) => {
+        const content = await readFile(filePath, 'utf8');
+        sentFiles.push({ fileName, caption, content, path: filePath });
+      },
+      getRuntimeDiagnostics: () => ({
+        uptimeSec: 125,
+        activeRunsForThread: 0,
+        activeObservedCount: 1,
+        activeObservedRunIds: ['run-live-9'],
+      }),
+      resolveActiveThread: async () => {
+        throw new Error('resolveActiveThread should not be called by /log');
+      },
+      setActiveThreadOverride: async () => {},
+      rollbackTurns: async () => {
+        throw new Error('unused');
+      },
+    });
+
+    // 1. Default `/log` sends diagnostic bundle as .txt file even when T3 is offline, and cleans up temp file
+    assert.equal(await handler({ name: 'log', args: '' }, binding, 'c2c:U1'), 'handled');
+    assert.equal(sentFiles.length, 1);
+    assert.match(sentFiles[0].fileName, /^t3-qqbot-diag-\d{8}-\d{6}\.txt$/);
+    assert.match(sentFiles[0].caption ?? '', /已打包脱敏诊断日志/);
+    assert.match(sentFiles[0].content, /=== T3 Code QQBot 诊断日志 ===/);
+    assert.match(sentFiles[0].content, /threadId=thread-log-1/);
+    assert.match(sentFiles[0].content, /activeObserved=1 \[run-live-9\]/);
+    assert.match(sentFiles[0].content, /Bearer \[REDACTED\]/);
+    assert.doesNotMatch(sentFiles[0].content, /tok_secret_abcdef/);
+    assert.match(sentFiles[0].content, /T3 QQBot gateway READY/);
+    assert.equal(existsSync(sentFiles[0].path), false);
+
+    // 2. `/log error bridge` filters to WARN/ERROR only
+    assert.equal(await handler({ name: 'log', args: 'error bridge' }, binding, 'c2c:U1'), 'handled');
+    assert.equal(sentFiles.length, 2);
+    assert.match(sentFiles[1].content, /rotated warn 2/);
+    assert.match(sentFiles[1].content, /QQ stream error/);
+    assert.doesNotMatch(sentFiles[1].content, /rotated line 1/);
+
+    // 3. File upload failure automatically falls back to inline text summary
+    const fallbackReplies: string[] = [];
+    const fallbackHandler = createSlashCommandHandler({
+      config: cfg,
+      observer: {} as Observer,
+      stateDir,
+      sendReply: async text => {
+        fallbackReplies.push(text);
+      },
+      sendFile: async () => {
+        throw new Error('simulated QQ file upload forbidden');
+      },
+      resolveActiveThread: async () => 'thread-log-1',
+      setActiveThreadOverride: async () => {},
+      rollbackTurns: async () => {
+        throw new Error('unused');
+      },
+    });
+    assert.equal(await fallbackHandler({ name: 'log', args: '' }, binding, 'c2c:U1'), 'handled');
+    assert.equal(fallbackReplies.length, 1);
+    assert.match(fallbackReplies[0], /日志文件回传失败.*自动降级为精简文本摘要/);
+    assert.match(fallbackReplies[0], /QQ stream error/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -30,7 +30,7 @@
 | [完整配置教程（docs/SETUP.md）](./docs/SETUP.md) | 从 0 开始建号、扫码绑定、附件回传、守护常驻与双机分离部署 |
 | [系统架构与协议（docs/ARCHITECTURE.md）](./docs/ARCHITECTURE.md) | 进程拓扑、T3 原生 WebSocket 协议、流式保活、`/update` 与 Windows 零窗口原理 |
 | [运维、排障与发版手册（docs/OPERATIONS.md）](./docs/OPERATIONS.md) | 守护管理、无窗口核验命令、断点补发（`recover`）与标准发版 SOP |
-| [更新日志（CHANGELOG.md）](./CHANGELOG.md) | `v1.0.0` ~ `v1.2.6` 完整简体中文版本演进记录 |
+| [更新日志（CHANGELOG.md）](./CHANGELOG.md) | `v1.0.0` ~ `v1.2.7` 完整简体中文版本演进记录 |
 | [安全策略（SECURITY.md）](./SECURITY.md) · [贡献指南（CONTRIBUTING.md）](./CONTRIBUTING.md) | 安全边界声明、开发规范与提交流程 |
 
 ## 3 分钟快速开始
@@ -63,7 +63,7 @@ t3-qqbot service install
 
 ### 方式二：下载 GitHub Release 离线发布包
 
-从 Releases 下载 `t3-code-qqbot-v1.2.6.zip`（Windows）或 `t3-code-qqbot-v1.2.6.tar.gz`（Linux），解压后执行：
+从 Releases 下载 `t3-code-qqbot-v1.2.7.zip`（Windows）或 `t3-code-qqbot-v1.2.7.tar.gz`（Linux），解压后执行：
 
 ```bash
 npm ci --omit=dev
@@ -89,6 +89,7 @@ node dist/cli.mjs init
 | `/compact` | `/compact 保留关键结论` | 透传给当前 T3 会话执行原生上下文压缩 |
 | `/status` (`/info`) | `/status` | 查看当前会话 ID、Provider、模型、运行状态与后台任务数 |
 | `/tasks` & `/cancel` (`/stop`) | `/tasks` · `/stop` · `/cancel all` | 查看后台任务，或立即中断当前轮次/取消委派子任务 |
+| `/log` (`/logs`, `/日志`) | `/log` · `/log 300` · `/log error` · `/log bridge` | 一键打包脱敏诊断日志（含运行状态、`bridge.log`、`gateway.log`、`service.log`）并以 `.txt` 文件形式回传 QQ，支持直接转发排障（上传失败时自动降级精简文本；加 `text` 可直出文本） |
 | `/update` (`/upgrade`) | `/update` | 自动检查并拉取更新后热重启：npm 全局安装自动执行 `npm install -g`、离线包目录自动从 npm 拉取官方包覆盖（保留本地配置与状态）、源码仓库自动 `git pull` 重建 |
 
 ## CLI 命令一览

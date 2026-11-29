@@ -1374,3 +1374,67 @@ test('bridge steers active run without queued notice, follows unread-steer reque
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('bridge handles /log end-to-end by uploading sanitized diagnostic .txt via sendMedia(fileType=4)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-log-e2e-'));
+  const stateDir = join(dir, 'state');
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(join(stateDir, 'bridge.log'), '2026-11-29T08:00:00Z [INFO] bridge sample line\n');
+  const config = parseConfig(
+    {
+      stateDir,
+      t3: { origin: 'http://127.0.0.1:3773' },
+      bridge: { host: '127.0.0.1', port: 18999 },
+      bindings: [{ scope: 'c2c:U_LOG', workspace: dir, threadId: 'thread-log-e2e' }],
+    },
+    join(dir, 'config.json'),
+  );
+  config.bridge.port = 0;
+
+  const uploadedMedia: { fileType: number; fileName: string; sizeBytes: number; content?: string }[] = [];
+  const runtime = await createBridgeRuntime(
+    config,
+    { appId: 'app-1', appSecret: 'sec-1', bridgeSecret: 'secret-token' },
+    {
+      attachFileLogger: false,
+      autoRecoverOnStartup: false,
+      checkT3Health: async () => true,
+      sendMedia: async payload => {
+        uploadedMedia.push({
+          fileType: payload.fileType,
+          fileName: payload.fileName,
+          sizeBytes: payload.sizeBytes,
+          content: payload.content,
+        });
+        return { message: { id: 'media-log-1' } };
+      },
+    },
+  );
+
+  const addr = runtime.server!.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const res = await fetch(`${baseUrl}/events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer secret-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        t: 'C2C_MESSAGE_CREATE',
+        d: { id: 'msg-log-1', content: '/log', author: { user_openid: 'U_LOG' } },
+      }),
+    });
+    assert.equal(res.status, 202);
+    for (let i = 0; i < 40 && uploadedMedia.length === 0; i++) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.equal(uploadedMedia.length, 1);
+    assert.equal(uploadedMedia[0].fileType, 4);
+    assert.match(uploadedMedia[0].fileName, /^t3-qqbot-diag-\d{8}-\d{6}\.txt$/);
+    assert.ok(uploadedMedia[0].sizeBytes > 100);
+    assert.match(uploadedMedia[0].content ?? '', /已打包脱敏诊断日志/);
+  } finally {
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

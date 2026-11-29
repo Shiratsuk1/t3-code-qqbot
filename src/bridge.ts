@@ -572,6 +572,14 @@ export async function createBridgeRuntime(
     checkT3Health?: () => Promise<boolean>;
     onRestartRequested?: () => void;
     sendText?: (reply: ReplyAddress, text: string) => Promise<{ id?: string }>;
+    sendMedia?: (payload: {
+      localPath: string;
+      fileType: 1 | 2 | 3 | 4;
+      fileName: string;
+      sizeBytes: number;
+      target: ReplyAddress;
+      content?: string;
+    }) => Promise<{ message?: { id?: string } }>;
     sendC2CStreamMessage?: MessageApi['sendC2CStreamMessage'];
     readReplyImpl?: typeof readReply;
     dispatchMessageImpl?: typeof dispatchMessage;
@@ -614,8 +622,19 @@ export async function createBridgeRuntime(
   }
 
   const shutdownController = new AbortController();
+  const bridgeStartedAt = Date.now();
   const qq = new QQBot({ appId: credentials.appId, appSecret: credentials.appSecret });
   const sendText = options.sendText ?? ((target: ReplyAddress, text: string) => qq.sendText(target, text));
+  const sendMedia =
+    options.sendMedia ??
+    ((payload: {
+      localPath: string;
+      fileType: 1 | 2 | 3 | 4;
+      fileName: string;
+      sizeBytes: number;
+      target: ReplyAddress;
+      content?: string;
+    }) => qq.sendMedia(payload));
   const readReplyFn = options.readReplyImpl ?? readReply;
   const dispatchMessageFn = options.dispatchMessageImpl ?? dispatchMessage;
   const getThreadProjectionFn = options.getThreadProjectionImpl ?? getThreadProjectionSummary;
@@ -758,6 +777,26 @@ export async function createBridgeRuntime(
       recentThreadsCache,
       recentTasksCache,
       sendReply: text => sendChunkedReply(reply, text),
+      sendFile: async (filePath, fileName, caption) => {
+        const info = await stat(filePath);
+        const outcome = await sendMedia({
+          localPath: filePath,
+          fileType: 4,
+          fileName,
+          sizeBytes: info.size,
+          target: reply,
+          ...(caption ? { content: sanitizeOutboundWithFallback(caption) } : {}),
+        });
+        if (!outcome?.message?.id) {
+          throw new Error('QQ 平台未确认日志文件送达（响应缺少 message.id）');
+        }
+      },
+      getRuntimeDiagnostics: activeThreadId => ({
+        uptimeSec: Math.floor((Date.now() - bridgeStartedAt) / 1000),
+        activeRunsForThread: activeThreadId ? (activeRunsByThread.get(activeThreadId) ?? 0) : 0,
+        activeObservedCount: activeObservedRuns.size,
+        activeObservedRunIds: [...activeObservedRuns.keys()],
+      }),
       resolveActiveThread: (binding, scope) => resolveThreadForBinding(binding, scope),
       setActiveThreadOverride: async (binding, nextThreadId) => {
         threadLocks.delete(binding.scopeHash);

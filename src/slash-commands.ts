@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, open, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { APP_VERSION, samePath } from './config.ts';
 import type { Observer, ProjectListItem } from './observe.ts';
+import { formatByteSize, formatQQApiError } from './protocol.ts';
 import type { NativeModelSelection, RollbackResult } from './t3-ws.ts';
 import type { ResolvedBinding, ResolvedPluginConfig } from './types.ts';
 
@@ -64,6 +65,7 @@ export type ParsedSlashCommand = {
     | 'provider'
     | 'tasks'
     | 'cancel'
+    | 'log'
     | 'update';
   args: string;
 };
@@ -101,6 +103,9 @@ const SLASH_COMMAND_MAP: Record<string, ParsedSlashCommand['name']> = {
   '/tasks': 'tasks',
   '/cancel': 'cancel',
   '/stop': 'cancel',
+  '/log': 'log',
+  '/logs': 'log',
+  '/日志': 'log',
   '/update': 'update',
   '/upgrade': 'update',
 };
@@ -249,8 +254,176 @@ export function formatSlashHelpText(): string {
     '• /compact [保留重点] — 透传给当前 T3 会话执行原生上下文压缩',
     '• /status — 查看当前会话 ID、Provider、模型档位、运行状态与后台任务（别名 /info）',
     '• /tasks & /cancel [taskId|all] — 查看后台任务，或中断当前轮次/取消子任务（别名 /stop）',
+    '• /log [行数|bridge|gateway|service|error|text] — 打包脱敏诊断日志并以文件形式回传，便于直接转发排障（别名 /logs、/日志）',
     '• /update — 检查最新版本并按安装形态热重启更新（支持 npm 全局 / 离线包 / git 源码，别名 /upgrade）',
   ].join('\n');
+}
+
+export type LogSourceFilter = 'all' | 'bridge' | 'gateway' | 'service';
+
+export type ParsedLogArgs = {
+  source: LogSourceFilter;
+  lines: number;
+  errorsOnly: boolean;
+  textMode: boolean;
+  error?: string;
+};
+
+const DEFAULT_LOG_FILE_LINES = 200;
+const DEFAULT_LOG_TEXT_LINES = 40;
+const MAX_LOG_FILE_LINES = 2000;
+const MAX_LOG_TEXT_LINES = 100;
+const MIN_LOG_LINES = 10;
+const LOG_ERROR_LINE_RE = /\[(WARN|ERROR)\]|error|failed|reject|timeout|timed out|disconnected|exception|ECONN/i;
+
+export function parseLogCommandArgs(rawArgs?: string): ParsedLogArgs {
+  const cleaned = rawArgs?.trim() ?? '';
+  let source: LogSourceFilter = 'all';
+  let errorsOnly = false;
+  let textMode = false;
+  let requestedLines: number | undefined;
+
+  if (cleaned) {
+    const tokens = cleaned.split(/\s+/).filter(Boolean);
+    for (const token of tokens) {
+      const low = token.toLowerCase();
+      if (/^\d+$/.test(low)) {
+        const parsed = Number.parseInt(low, 10);
+        if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+          return {
+            source,
+            lines: DEFAULT_LOG_FILE_LINES,
+            errorsOnly,
+            textMode,
+            error: `无效的日志行数 "${token}"。示例：/log、/log 300、/log error、/log bridge 200。`,
+          };
+        }
+        requestedLines = parsed;
+      } else if (low === 'all' || low === '全部') {
+        source = 'all';
+      } else if (low === 'bridge' || low === 'b') {
+        source = 'bridge';
+      } else if (low === 'gateway' || low === 'gw' || low === 'g') {
+        source = 'gateway';
+      } else if (low === 'service' || low === 'svc' || low === 's') {
+        source = 'service';
+      } else if (low === 'error' || low === 'errors' || low === 'err' || low === 'warn' || low === '错误') {
+        errorsOnly = true;
+      } else if (low === 'text' || low === 'txt' || low === 'inline' || low === '文本') {
+        textMode = true;
+      } else {
+        return {
+          source,
+          lines: DEFAULT_LOG_FILE_LINES,
+          errorsOnly,
+          textMode,
+          error: `无法识别 /log 参数 "${token}"。支持：行数（如 200）、来源（all / bridge / gateway / service）、error（仅告警与错误）、text（纯文本直出）。`,
+        };
+      }
+    }
+  }
+
+  const defaultLines = textMode ? DEFAULT_LOG_TEXT_LINES : DEFAULT_LOG_FILE_LINES;
+  const maxLines = textMode ? MAX_LOG_TEXT_LINES : MAX_LOG_FILE_LINES;
+  const lines = Math.min(maxLines, Math.max(textMode ? 5 : MIN_LOG_LINES, requestedLines ?? defaultLines));
+  return { source, lines, errorsOnly, textMode };
+}
+
+export function sanitizeDiagnosticLogText(raw: string): string {
+  return raw
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
+    .replace(
+      /("(?:appSecret|bridgeSecret|clientSecret|access_token|token|password)"\s*:\s*")([^"]*)(")/gi,
+      '$1[REDACTED]$3',
+    )
+    .replace(
+      /\b(QQ_APP_SECRET|QQ_BRIDGE_SECRET|appSecret|bridgeSecret|clientSecret|access_token)\s*=\s*([^\s,"']+)/gi,
+      '$1=[REDACTED]',
+    )
+    .replace(/\b(c2c|group):([A-Za-z0-9_-]{12,})\b/g, (_m, scopeKind: string, openid: string) => {
+      return `${scopeKind}:${openid.slice(0, 4)}...${openid.slice(-4)}`;
+    });
+}
+
+async function readTailChunk(filePath: string, maxBytes: number): Promise<{ text: string; sizeBytes: number } | null> {
+  let fh: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    fh = await open(filePath, 'r');
+    const info = await fh.stat();
+    if (!info.isFile()) return null;
+    const sizeBytes = info.size;
+    if (sizeBytes === 0) return { text: '', sizeBytes: 0 };
+    const toRead = Math.min(sizeBytes, maxBytes);
+    const startPos = sizeBytes - toRead;
+    const buf = Buffer.alloc(toRead);
+    const { bytesRead } = await fh.read(buf, 0, toRead, startPos);
+    let text = buf.subarray(0, bytesRead).toString('utf8');
+    // Drop a potentially split first UTF-8 line when reading from mid-file
+    if (startPos > 0) {
+      const nl = text.indexOf('\n');
+      if (nl >= 0) text = text.slice(nl + 1);
+    }
+    return { text, sizeBytes };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
+export async function readLogTailLines(
+  logPath: string,
+  maxLines: number,
+  options: { maxReadBytes?: number; errorsOnly?: boolean } = {},
+): Promise<{ lines: string[]; sizeBytes: number; exists: boolean; totalMatched: number }> {
+  const maxReadBytes = options.maxReadBytes ?? 512 * 1024;
+  const primary = await readTailChunk(logPath, maxReadBytes);
+  if (!primary) {
+    return { lines: [], sizeBytes: 0, exists: false, totalMatched: 0 };
+  }
+  const splitLines = (text: string) =>
+    text
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .filter(line => line.length > 0);
+
+  let combined = splitLines(primary.text);
+  let totalSize = primary.sizeBytes;
+  if (options.errorsOnly) {
+    combined = combined.filter(line => LOG_ERROR_LINE_RE.test(line));
+  }
+
+  // If current log file just rotated and has fewer lines than requested, top up from .1
+  if (combined.length < maxLines) {
+    const rotated = await readTailChunk(`${logPath}.1`, Math.floor(maxReadBytes / 2));
+    if (rotated) {
+      totalSize += rotated.sizeBytes;
+      let prevLines = splitLines(rotated.text);
+      if (options.errorsOnly) {
+        prevLines = prevLines.filter(line => LOG_ERROR_LINE_RE.test(line));
+      }
+      combined = [...prevLines, ...combined];
+    }
+  }
+
+  const totalMatched = combined.length;
+  const tail = combined.slice(-maxLines);
+  return { lines: tail, sizeBytes: totalSize, exists: true, totalMatched };
+}
+
+function formatUptime(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  const parts: string[] = [];
+  if (d > 0) parts.push(`${d}d`);
+  if (h > 0 || d > 0) parts.push(`${h}h`);
+  if (m > 0 || h > 0 || d > 0) parts.push(`${m}m`);
+  parts.push(`${rem}s`);
+  return parts.join(' ');
 }
 
 export function findEffortOption(model: ProviderModelSpec | undefined): ProviderOptionSpec | undefined {
@@ -489,6 +662,13 @@ export type ThreadListRow = {
   updatedAt?: string;
 };
 
+export type RuntimeDiagnosticSnapshot = {
+  uptimeSec: number;
+  activeRunsForThread: number;
+  activeObservedCount: number;
+  activeObservedRunIds: string[];
+};
+
 export type SlashHandlerDeps = {
   config: ResolvedPluginConfig;
   observer: Observer;
@@ -496,6 +676,8 @@ export type SlashHandlerDeps = {
   recentThreadsCache?: Map<string, ThreadListRow[]>;
   recentTasksCache?: Map<string, string[]>;
   sendReply: (text: string) => Promise<void>;
+  sendFile?: (filePath: string, fileName: string, caption?: string) => Promise<void>;
+  getRuntimeDiagnostics?: (threadId?: string) => RuntimeDiagnosticSnapshot;
   resolveActiveThread: (binding: ResolvedBinding, scope: string) => Promise<string>;
   setActiveThreadOverride: (binding: ResolvedBinding, threadId: string | null) => Promise<void>;
   getThreadConfig?: (threadId: string) => Promise<ThreadConfigureResult>;
@@ -590,6 +772,125 @@ export function createSlashCommandHandler(deps: SlashHandlerDeps) {
 
     if (cmd.name === 'update') {
       await handleSelfUpdate(deps);
+      return 'handled';
+    }
+
+    if (cmd.name === 'log') {
+      const parsed = parseLogCommandArgs(cmd.args);
+      if (parsed.error) {
+        await deps.sendReply(parsed.error);
+        return 'handled';
+      }
+
+      const activeThreadId =
+        (await readActiveThreadOverride(deps.stateDir, binding.scopeHash).catch(() => undefined)) ??
+        binding.threadId ??
+        '(尚未创建)';
+      const pkgRoot = resolve(import.meta.dirname, '..');
+      const installMode = detectInstallMode(pkgRoot);
+      const runtimeDiag = deps.getRuntimeDiagnostics?.(
+        activeThreadId !== '(尚未创建)' ? activeThreadId : undefined,
+      );
+
+      let runJsonCount = 0;
+      let deliveredCount = 0;
+      try {
+        const stateEntries = await readdir(deps.stateDir);
+        for (const entry of stateEntries) {
+          if (entry.endsWith('.run.json')) runJsonCount++;
+          else if (entry.endsWith('.delivered')) deliveredCount++;
+        }
+      } catch {
+        // Ignore unreadable stateDir
+      }
+
+      const logFiles: { key: 'bridge' | 'gateway' | 'service'; fileName: string }[] =
+        parsed.source === 'all'
+          ? [
+              { key: 'bridge', fileName: 'bridge.log' },
+              { key: 'gateway', fileName: 'gateway.log' },
+              { key: 'service', fileName: 'service.log' },
+            ]
+          : [{ key: parsed.source, fileName: `${parsed.source}.log` }];
+
+      const now = new Date();
+      const t3OriginSafe = deps.config.t3.origin.replace(/^https?:\/\//i, '');
+      const headerLines = [
+        '=== T3 Code QQBot 诊断日志 ===',
+        `导出时间: ${now.toISOString()}`,
+        `插件版本: v${APP_VERSION} (安装形态: ${installMode})`,
+        `运行环境: Node ${process.version} · ${process.platform} (${process.arch})${runtimeDiag ? ` · 运行时长: ${formatUptime(runtimeDiag.uptimeSec)}` : ''}`,
+        `当前会话: threadId=${activeThreadId} | T3=${t3OriginSafe}`,
+        ...(runtimeDiag
+          ? [
+              `活跃状态: activeRunsForThread=${runtimeDiag.activeRunsForThread} | activeObserved=${runtimeDiag.activeObservedCount}${runtimeDiag.activeObservedRunIds.length ? ` [${runtimeDiag.activeObservedRunIds.slice(0, 8).join(', ')}]` : ''}`,
+            ]
+          : []),
+        `桥接配置: port=${deps.config.bridge.port} | streaming=${deps.config.bridge.enableStreaming ? 'on' : 'off'} | autoSettle=${deps.config.bridge.autoSettleThread ? 'on' : 'off'} | proactiveBg=${deps.config.bridge.proactiveBackgroundReports ? 'on' : 'off'} | bindings=${deps.config.bindings.length}`,
+        `状态目录: runRecords=${runJsonCount} | deliveredReceipts=${deliveredCount}`,
+        `筛选条件: source=${parsed.source} | lines=${parsed.lines} | errorsOnly=${parsed.errorsOnly}`,
+      ];
+
+      const sections: string[] = [];
+      let totalLinesIncluded = 0;
+      let foundLogFiles = 0;
+      for (const item of logFiles) {
+        const logPath = join(deps.stateDir, item.fileName);
+        const tail = await readLogTailLines(logPath, parsed.lines, { errorsOnly: parsed.errorsOnly });
+        if (!tail.exists) {
+          sections.push(`--- [${item.fileName}] (文件不存在) ---`);
+          continue;
+        }
+        foundLogFiles++;
+        totalLinesIncluded += tail.lines.length;
+        const header = `--- [${item.fileName}] (导出 ${tail.lines.length} 行 / 匹配 ${tail.totalMatched} 行 / 文件总计 ${formatByteSize(tail.sizeBytes)}) ---`;
+        if (tail.lines.length === 0) {
+          sections.push(`${header}\n${parsed.errorsOnly ? '(最近窗口内无 WARN/ERROR 记录)' : '(暂无日志内容)'}`);
+        } else {
+          sections.push(`${header}\n${sanitizeDiagnosticLogText(tail.lines.join('\n'))}`);
+        }
+      }
+
+      const fullContent = `${headerLines.join('\n')}\n\n${sections.join('\n\n')}\n`;
+
+      if (!parsed.textMode && deps.sendFile) {
+        const stamp = now
+          .toISOString()
+          .replace(/[-:]/g, '')
+          .replace('T', '-')
+          .slice(0, 15);
+        const exportName = `t3-qqbot-diag-${stamp}.txt`;
+        const stageDir = await mkdtemp(join(tmpdir(), 't3-qqbot-log-'));
+        const tempFilePath = join(stageDir, exportName);
+        try {
+          await writeFile(tempFilePath, fullContent, { encoding: 'utf8', mode: 0o600 });
+          const caption = `已打包脱敏诊断日志（v${APP_VERSION} · ${foundLogFiles} 份日志 · 共 ${totalLinesIncluded} 行），可直接转发给开发者排障。`;
+          await deps.sendFile(tempFilePath, exportName, caption);
+          return 'handled';
+        } catch (fileErr) {
+          console.warn('QQ /log file upload failed, falling back to inline text', formatQQApiError(fileErr));
+          const compactLines = [
+            ...headerLines,
+            '',
+            `（日志文件回传失败：${formatQQApiError(fileErr)}，已自动降级为精简文本摘要，发 /log text 可直接看文本）`,
+            '',
+            ...sections.map(sec => {
+              const secLines = sec.split('\n');
+              return secLines.length > 22
+                ? [secLines[0], '…（仅展示末尾 20 行）', ...secLines.slice(-20)].join('\n')
+                : sec;
+            }),
+          ];
+          const textFallback = compactLines.join('\n');
+          await deps.sendReply(textFallback.length > 3800 ? textFallback.slice(0, 3800) + '\n…（已截断）' : textFallback);
+          return 'handled';
+        } finally {
+          await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+
+      const inlineOut = fullContent.length > 3800 ? fullContent.slice(0, 3800) + '\n…（文本模式已截断，发 /log 可导出完整文件）' : fullContent;
+      await deps.sendReply(inlineOut);
       return 'handled';
     }
 
