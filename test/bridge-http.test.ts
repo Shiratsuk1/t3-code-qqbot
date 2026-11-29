@@ -14,8 +14,9 @@ import {
   rotateLogFileIfNeeded,
   splitMarkdownChunks,
   startTypingKeepalive,
+  UPDATE_RESTART_NOTICE_FILE,
 } from '../src/bridge.ts';
-import { parseConfig } from '../src/config.ts';
+import { APP_VERSION, parseConfig } from '../src/config.ts';
 import type { Observer } from '../src/observe.ts';
 import { AttachmentError, digest } from '../src/protocol.ts';
 
@@ -1443,6 +1444,102 @@ test('bridge handles /log end-to-end by uploading sanitized diagnostic .txt via 
     assert.match(uploadedMedia[0].content ?? '', /已打包脱敏诊断日志/);
   } finally {
     await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('bridge sends proactive ready notice on startup after /update restart, falls back on expired msg_id, and ignores stale markers', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-update-notice-'));
+  const stateDir = join(dir, 'state');
+  await mkdir(stateDir, { recursive: true });
+  const config = parseConfig(
+    {
+      stateDir,
+      t3: { origin: 'http://127.0.0.1:3773' },
+      bridge: { host: '127.0.0.1', port: 18999 },
+      bindings: [],
+    },
+    join(dir, 'config.json'),
+  );
+
+  // Case 1: Fresh marker with expired passive msg_id -> falls back to proactive push and deletes marker
+  const markerPath = join(stateDir, UPDATE_RESTART_NOTICE_FILE);
+  await writeFile(
+    markerPath,
+    JSON.stringify({
+      reply: { scope: 'c2c', targetId: 'U_UPD', msgId: 'EXPIRED_UPD_MSG' },
+      mode: 'npm-global',
+      fromVersion: '1.2.7',
+      toVersion: APP_VERSION,
+      requestedAt: Date.now(),
+    }),
+  );
+
+  const delivered: { msgId?: string; text: string }[] = [];
+  const runtime1 = await createBridgeRuntime(
+    config,
+    { appId: 'app-1', appSecret: 'sec-1', bridgeSecret: 'secret-token' },
+    {
+      listen: false,
+      attachFileLogger: false,
+      autoRecoverOnStartup: false,
+      sendUpdateNoticeOnStartup: true,
+      sendText: async (reply, text) => {
+        if (reply.msgId === 'EXPIRED_UPD_MSG') {
+          throw new ApiError('msg_id expired', 400, '/v2/users/U_UPD/messages', 40034005, 'msg_id expired');
+        }
+        delivered.push({ msgId: reply.msgId, text });
+        return { id: 'upd-ok-1' };
+      },
+    },
+  );
+
+  try {
+    for (let i = 0; i < 40 && delivered.length === 0; i++) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].msgId, undefined);
+    assert.match(delivered[0].text, new RegExp(`热重启完成，新版服务已就绪（v1\\.2\\.7 -> v${APP_VERSION.replace(/\./g, '\\.')}）`));
+    assert.equal(existsSync(markerPath), false);
+  } finally {
+    await runtime1.close();
+  }
+
+  // Case 2: Stale marker (> 15 min) is silently unlinked without sending
+  await writeFile(
+    markerPath,
+    JSON.stringify({
+      reply: { scope: 'c2c', targetId: 'U_UPD', msgId: 'OLD_MSG' },
+      mode: 'git',
+      fromVersion: '1.2.7',
+      toVersion: APP_VERSION,
+      fromCommit: 'aaa1111',
+      toCommit: 'bbb2222',
+      requestedAt: Date.now() - 20 * 60_000,
+    }),
+  );
+  const staleDelivered: string[] = [];
+  const runtime2 = await createBridgeRuntime(
+    config,
+    { appId: 'app-1', appSecret: 'sec-1', bridgeSecret: 'secret-token' },
+    {
+      listen: false,
+      attachFileLogger: false,
+      autoRecoverOnStartup: false,
+      sendUpdateNoticeOnStartup: true,
+      sendText: async (_reply, text) => {
+        staleDelivered.push(text);
+        return { id: 'unused' };
+      },
+    },
+  );
+  try {
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(staleDelivered.length, 0);
+    assert.equal(existsSync(markerPath), false);
+  } finally {
+    await runtime2.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

@@ -669,6 +669,14 @@ export type RuntimeDiagnosticSnapshot = {
   activeObservedRunIds: string[];
 };
 
+export type UpdateRestartInfo = {
+  mode: 'git' | 'npm-global' | 'standalone';
+  fromVersion: string;
+  toVersion: string;
+  fromCommit?: string;
+  toCommit?: string;
+};
+
 export type SlashHandlerDeps = {
   config: ResolvedPluginConfig;
   observer: Observer;
@@ -689,6 +697,7 @@ export type SlashHandlerDeps = {
   }) => Promise<{ threadId: string }>;
   stopThread?: (threadId: string, options: { reason?: string; stopDelegatedTasks?: boolean }) => Promise<void>;
   rollbackTurns: (threadId: string, turns: number, restoreFiles: boolean) => Promise<RollbackResult>;
+  onBeforeUpdateRestart?: (info: UpdateRestartInfo) => Promise<void>;
   triggerGracefulRestart?: () => void;
 };
 
@@ -1591,6 +1600,13 @@ export async function handleSelfUpdate(deps: SlashHandlerDeps, options: SelfUpda
       }
       await runNpm(['install', '--no-audit', '--no-fund'], pkgRoot, 120_000);
       await runNpm(['run', 'build'], pkgRoot, 120_000);
+      await deps.onBeforeUpdateRestart?.({
+        mode: 'git',
+        fromVersion: currentVersion,
+        toVersion: currentVersion,
+        fromCommit: before,
+        toCommit: after,
+      });
       await deps.sendReply(`源码更新完成（${before} -> ${after}），正在热重启服务以加载新版…`);
       if (deps.triggerGracefulRestart) {
         setTimeout(() => deps.triggerGracefulRestart!(), 800);
@@ -1630,6 +1646,11 @@ export async function handleSelfUpdate(deps: SlashHandlerDeps, options: SelfUpda
       }
       // Use tmpdir() as cwd so Windows does not hold a directory handle on pkgRoot while npm renames it
       await runNpm(installArgs, tmpdir(), 180_000);
+      await deps.onBeforeUpdateRestart?.({
+        mode: 'npm-global',
+        fromVersion: currentVersion,
+        toVersion: latestVersion,
+      });
       await deps.sendReply(`已通过 npm 自动更新至 v${latestVersion}（原 v${currentVersion}），正在热重启服务以加载新版…`);
       if (deps.triggerGracefulRestart) {
         setTimeout(() => deps.triggerGracefulRestart!(), 800);
@@ -1691,6 +1712,11 @@ export async function handleSelfUpdate(deps: SlashHandlerDeps, options: SelfUpda
         await runNpm(['install', '--omit=dev', '--no-audit', '--no-fund'], pkgRoot, 180_000);
       }
 
+      await deps.onBeforeUpdateRestart?.({
+        mode: 'standalone',
+        fromVersion: currentVersion,
+        toVersion: latestVersion,
+      });
       await deps.sendReply(`已通过 npm 自动更新至 v${latestVersion}（原 v${currentVersion}），正在热重启服务以加载新版…`);
       if (deps.triggerGracefulRestart) {
         setTimeout(() => deps.triggerGracefulRestart!(), 800);

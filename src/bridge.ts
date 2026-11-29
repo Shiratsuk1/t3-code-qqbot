@@ -14,6 +14,7 @@ import {
 } from '@tencent-connect/qqbot-nodejs';
 import { ApiClient, MessageApi } from '@tencent-connect/qqbot-nodejs/protocol';
 import {
+  APP_VERSION,
   findBindingForScope,
   isMainModule,
   loadConfig,
@@ -193,6 +194,18 @@ const DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024;
 const DEFAULT_STATE_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 const STARTUP_RECOVER_WINDOW_MS = 24 * 60 * 60_000;
 const DEFAULT_SLOW_TASK_NOTICE_MS = 20_000;
+export const UPDATE_RESTART_NOTICE_FILE = 'update-restart-notice.json';
+const UPDATE_RESTART_NOTICE_MAX_AGE_MS = 15 * 60_000;
+
+export type PendingUpdateRestartNotice = {
+  reply: ReplyAddress;
+  mode: 'git' | 'npm-global' | 'standalone';
+  fromVersion: string;
+  toVersion: string;
+  fromCommit?: string;
+  toCommit?: string;
+  requestedAt: number;
+};
 
 function charLen(text: string): number {
   return Array.from(text).length;
@@ -565,6 +578,7 @@ export async function createBridgeRuntime(
     listen?: boolean;
     attachFileLogger?: boolean;
     autoRecoverOnStartup?: boolean;
+    sendUpdateNoticeOnStartup?: boolean;
     slowTaskNoticeMs?: number;
     logMaxBytes?: number;
     stateMaxAgeMs?: number;
@@ -832,6 +846,21 @@ export async function createBridgeRuntime(
           { scopes: ['orchestration:read', 'orchestration:operate'], ttl: '2m', label: 'T3 QQBot rollback' },
           token => rollbackThreadTurns(config.t3.origin, token, threadId, { turns, restoreFiles }),
         ),
+      onBeforeUpdateRestart: async info => {
+        const pending: PendingUpdateRestartNotice = {
+          reply,
+          ...info,
+          requestedAt: Date.now(),
+        };
+        await writeFile(join(root, UPDATE_RESTART_NOTICE_FILE), JSON.stringify(pending), { mode: 0o600 }).catch(
+          error => {
+            console.warn(
+              'Failed to persist post-update restart notice marker',
+              error instanceof Error ? error.message : String(error),
+            );
+          },
+        );
+      },
       triggerGracefulRestart: () => {
         console.info('Triggering graceful restart after /update...');
         if (options.onRestartRequested) {
@@ -1942,6 +1971,74 @@ export async function createBridgeRuntime(
         resolveListen();
       });
     });
+  }
+
+  const shouldSendUpdateNotice = options.sendUpdateNoticeOnStartup ?? options.listen !== false;
+  if (shouldSendUpdateNotice) {
+    void (async () => {
+      const markerPath = join(root, UPDATE_RESTART_NOTICE_FILE);
+      let raw: string;
+      try {
+        raw = await readFile(markerPath, 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          console.warn(
+            'Failed to read post-update restart notice marker',
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+        return;
+      }
+      await unlink(markerPath).catch(() => {});
+      let notice: PendingUpdateRestartNotice;
+      try {
+        notice = JSON.parse(raw) as PendingUpdateRestartNotice;
+      } catch {
+        return;
+      }
+      if (!notice?.reply?.scope || !notice.reply.targetId) return;
+      if (typeof notice.requestedAt === 'number' && Date.now() - notice.requestedAt > UPDATE_RESTART_NOTICE_MAX_AGE_MS) {
+        return;
+      }
+      const readyMessage =
+        notice.mode === 'git'
+          ? `热重启完成，新版服务已就绪（v${APP_VERSION} · ${notice.fromCommit ?? '?'} -> ${notice.toCommit ?? '?'}）。现在可以继续对话了。`
+          : `热重启完成，新版服务已就绪（v${notice.fromVersion} -> v${APP_VERSION}）。现在可以继续对话了。`;
+      const retryDelays = [0, 1500, 3000];
+      for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+        if (shutdownController.signal.aborted) return;
+        if (retryDelays[attempt] > 0) {
+          await sleep(retryDelays[attempt], undefined, { signal: shutdownController.signal }).catch(() => {});
+          if (shutdownController.signal.aborted) return;
+        }
+        try {
+          await sendText(notice.reply, readyMessage);
+          console.info('QQ post-update restart ready notice delivered', APP_VERSION);
+          return;
+        } catch (error) {
+          if (isExpiredPassiveReplyError(error)) {
+            try {
+              const proactiveTarget = {
+                scope: notice.reply.scope,
+                targetId: notice.reply.targetId,
+              } as unknown as ReplyAddress;
+              await sendText(proactiveTarget, readyMessage);
+              console.info('QQ post-update restart ready notice delivered (proactive fallback)', APP_VERSION);
+              return;
+            } catch (proactiveErr) {
+              console.warn(
+                'QQ post-update restart notice proactive fallback failed',
+                formatQQApiError(proactiveErr),
+              );
+              return;
+            }
+          }
+          if (attempt === retryDelays.length - 1) {
+            console.warn('QQ post-update restart notice delivery failed', formatQQApiError(error));
+          }
+        }
+      }
+    })();
   }
 
   const shouldAutoRecover = options.autoRecoverOnStartup ?? options.listen !== false;

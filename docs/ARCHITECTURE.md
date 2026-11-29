@@ -94,7 +94,7 @@ sequenceDiagram
 2. **`npm-global` 全局安装**：查询 `https://registry.npmjs.org/t3-code-qqbot/latest`，以 `os.tmpdir()` 为工作目录通过 `process.execPath` 直接调用 `npm-cli.js install -g t3-code-qqbot@<latest>`（规避 Windows 下目录占用 `EBUSY` 及 `cmd.exe` 引号转义问题）。
 3. **`standalone` 离线解压目录**：下载官方 npm `.tgz` 至临时目录解压校验后，仅覆盖 `dist/`、`docs/`、`scripts/`、`package.json` 等运行时文件，**绝对不动 `config.json`、`credentials.json` 与 `state/`**；若依赖清单变化自动补跑 `npm install --omit=dev`。
 
-更新完成后，`bridge.mjs` 优雅关闭 HTTP 与 WS 连接并以 **`SELF_UPDATE_EXIT_CODE = 75`** 退出；无论是带 `--supervise` 的后台守护（Windows 计划任务 / Linux `systemd --user`）还是前台 `t3-qqbot start`，捕获退出码 `75` 后均跳过指数退避，**立即平滑重启新版桥接与网关**；独立运行的 `t3-qqbot bridge` 收到 `75` 时会打印明确的简体中文重启提示并以退出码 `75` 优雅收敛。
+更新完成后，先在 `state/update-restart-notice.json` 写入待回执标记，随后 `bridge.mjs` 优雅关闭 HTTP 与 WS 连接并以 **`SELF_UPDATE_EXIT_CODE = 75`** 退出；无论是带 `--supervise` 的后台守护（Windows 计划任务 / Linux `systemd --user`）还是前台 `t3-qqbot start`，捕获退出码 `75` 后均跳过指数退避，**立即平滑重启新版桥接与网关**；新版 `bridge.mjs` 启动监听就绪后自动消费该标记，向原 QQ 对话主动发送「热重启完成，新版服务已就绪」通知（优先复用 `/update` 被动回复并在过期时自动降级主动推送）；独立运行的 `t3-qqbot bridge` 收到 `75` 时会打印明确的简体中文重启提示并以退出码 `75` 优雅收敛。
 
 ---
 
