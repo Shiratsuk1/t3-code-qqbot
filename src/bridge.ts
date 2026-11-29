@@ -883,11 +883,29 @@ export async function createBridgeRuntime(
     });
 
   function delegatedReplies(projection: ThreadProjectionSummary, runId: string) {
-    return new Set(
-      projection.messages
-        ?.filter(message => message.runId && message.runId !== runId && message.delegatedCompletion?.parentRunId === runId)
-        .map(message => message.runId!),
+    const replies = new Set<string>();
+    for (const message of projection.messages ?? []) {
+      if (message.runId && message.runId !== runId && message.delegatedCompletion?.parentRunId === runId) {
+        replies.add(message.runId);
+      }
+    }
+    const taskIds = new Set(projection.subagents?.filter(task => task.runId === runId).map(task => task.id));
+    if (!taskIds.size) return replies;
+
+    // T3 can omit the internal wake message from the public message list and expose it as a notification.
+    const wakeRunsByItem = new Map(
+      projection.runs
+        .filter(run => run.id !== runId && run.userMessageId)
+        .map(run => [`turn-item:message:${encodeURIComponent(run.userMessageId!)}`, run.id]),
     );
+    for (const item of projection.turnItems) {
+      if (item.type !== 'notification' || item.source?.kind !== 'delegated_task' || !item.id) continue;
+      const wakeRunId = wakeRunsByItem.get(item.id);
+      if (wakeRunId && wakeRunId === item.runId && item.source.taskIds?.some(taskId => taskIds.has(taskId))) {
+        replies.add(wakeRunId);
+      }
+    }
+    return replies;
   }
 
   function hasPendingDelegatedReplies(projection: ThreadProjectionSummary, runId: string) {

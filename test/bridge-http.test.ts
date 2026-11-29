@@ -987,17 +987,28 @@ test('startup recovery relays the main thread follow-up without forwarding raw o
         return {
           runs: [
             { id: 'run-startup-1', status: 'completed' },
-            { id: 'run-follow-up', status: 'completed' },
+            { id: 'run-follow-up', status: 'completed', userMessageId: 'wake:message' },
             { id: 'run-unrelated', status: 'completed' },
           ],
           turnItems: [
             { id: 'bg-item-1', type: 'subagent', runId: 'run-startup-1', status: 'completed', text: '子任务原文' },
+            ...(pending ? [] : [
+              {
+                id: 'turn-item:message:wake%3Amessage',
+                type: 'notification',
+                runId: 'run-follow-up',
+                source: { kind: 'delegated_task', taskIds: ['bg-task-1'] },
+              },
+              {
+                id: 'attached-notification',
+                type: 'notification',
+                runId: 'run-unrelated',
+                source: { kind: 'delegated_task', taskIds: ['bg-task-1'] },
+              },
+            ]),
           ],
           messages: [
             { runId: 'run-unrelated', delegatedCompletion: { parentRunId: 'different-run', taskIds: ['other-task'] } },
-            ...(pending ? [] : [
-              { runId: 'run-follow-up', delegatedCompletion: { parentRunId: 'run-startup-1', taskIds: ['bg-task-1'] } },
-            ]),
           ],
           subagents: [
             {

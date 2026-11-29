@@ -34,6 +34,7 @@ type ProjectionTurnItem = {
   status?: string;
   text?: string;
   inputIntent?: string;
+  source?: { kind?: string; taskIds?: string[] };
 };
 
 type Projection = {
