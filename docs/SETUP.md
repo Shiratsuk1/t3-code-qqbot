@@ -217,6 +217,8 @@ QQ 开放平台后台不会直接显示你个人账号对应的 `user_openid`。
 
 ## 7. （可选）启用 `qqbot_send_media` 让 AI 回传图片/文件
 
+QQ 发起的任务可直接回传文件。让 AI 把文件保存到绑定工作区，并在回复里用 Markdown 链接指向它的绝对 `file:///` URL。桥接器会把该文件发到本次 QQ 对话，适用于 `.docx` 等普通文件，也无需注册媒体 MCP。桌面端上传的原始附件仍由 T3 保管，只有助手明确链接且位于绑定工作区的文件才会走这条回传链路。
+
 加上 `--install-media-mcp` 参数后：
 
 - **Antigravity Provider**：

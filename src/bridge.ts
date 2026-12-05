@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { extname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import {
   QQBot,
   StreamContentType,
@@ -33,6 +34,7 @@ import {
   formatQQApiError,
   isT3NativeImageMime,
   mimeFromExtension,
+  safeArtifact,
   sanitizeOutboundQQText,
   saveAttachment,
   T3_MAX_FILE_BYTES,
@@ -84,6 +86,14 @@ export type LocalFallbackAttachment = {
   sizeBytes: number;
   reason: string;
 };
+
+const QQ_FILE_DELIVERY_HINT = '[QQ 文件回传] 用户需要收到文件时，请将文件保存到绑定工作区，并在最终回复中用 Markdown 链接指向该文件的绝对 file:/// URL，例如 [报告.docx](file:///工作区/报告.docx)。桥接器会将链接指向的文件发送到本次 QQ 对话，无需再调用媒体工具发送同一文件。';
+
+function getReplyFileLinks(text: string): Set<string> {
+  const links = new Set<string>();
+  sanitizeOutboundQQText(text, { onLocalFileLink: url => links.add(url) });
+  return links;
+}
 
 export function buildInboundMessageText(
   content: string | undefined,
@@ -1152,6 +1162,44 @@ export async function createBridgeRuntime(
       );
     };
 
+    const sendReplyFiles = async (text: string) => {
+      const binding = findBindingForScope(config, `${reply.scope}:${reply.targetId}`);
+      if (!binding) return;
+      const links = getReplyFileLinks(text);
+      for (const link of links) {
+        let file: Awaited<ReturnType<typeof safeArtifact>>;
+        try {
+          file = await safeArtifact(binding.workspace, fileURLToPath(link), {
+            maxBytes: config.attachments.maxOutboundBytes,
+          });
+        } catch (error) {
+          console.warn('QQ reply attachment skipped', key, runId, error instanceof AttachmentError ? error.code : 'invalid-path');
+          await sendNoticeWithRecoveryFallback('有文件未能发送。请确认文件已生成、位于绑定工作区内且大小符合 QQ 限制。', 'reply-attachment-invalid');
+          continue;
+        }
+        const receipt = join(root, digest(`${runId}\0media\0${file.localPath}`) + '.delivered');
+        if (await readFile(receipt).then(() => true, error => {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+          throw error;
+        })) continue;
+
+        let outcome: Awaited<ReturnType<typeof sendMedia>>;
+        try {
+          outcome = await sendMedia({ ...file, target: reply });
+        } catch (error) {
+          if ((!live || delegatedReply) && config.bridge.proactiveBackgroundReports && isExpiredPassiveReplyError(error)) {
+            const target = { scope: reply.scope, targetId: reply.targetId } as ReplyAddress;
+            outcome = await sendMedia({ ...file, target });
+          } else {
+            await sendNoticeWithRecoveryFallback(`QQ 未能发送文件「${file.fileName}」。`, 'reply-attachment-upload');
+            throw error;
+          }
+        }
+        if (!outcome.message?.id) throw new Error('QQ did not confirm the file reply');
+        await writeFile(receipt, outcome.message.id, { mode: 0o600 });
+      }
+    };
+
     const sendMessage = async (item: { id: string; text: string; updatedAt: string }) => {
       markFirstText(item);
       if (live) timing('text_completed', key, runId, item.id, Date.parse(item.updatedAt));
@@ -1307,6 +1355,7 @@ export async function createBridgeRuntime(
           Date.now() - Date.parse(item.updatedAt),
         );
       }
+      await sendReplyFiles(item.text);
     };
 
     if (live && reply.scope !== 'c2c' && slowTaskNoticeMs > 0) {
@@ -1776,7 +1825,7 @@ export async function createBridgeRuntime(
             dispatchMessageFn(config.t3.origin, token, {
               threadId: resolvedThreadId,
               key,
-              text: dispatchText,
+              text: `${dispatchText}\n\n${QQ_FILE_DELIVERY_HINT}`,
               attachments: uploadedAttachments,
               mode: 'steer',
             }),
@@ -2101,7 +2150,8 @@ export async function createBridgeRuntime(
               );
               const hasFollowUp = hasPendingDelegatedReplies(projection, record.runId) ||
                 delegatedReplies(projection, record.runId).size > 0;
-              let allChunksAlreadyDelivered = assistantItems.length > 0 && !hasFollowUp;
+              let allChunksAlreadyDelivered = assistantItems.length > 0 && !hasFollowUp &&
+                assistantItems.every(item => getReplyFileLinks(item.text!).size === 0);
               if (allChunksAlreadyDelivered) {
                 for (const item of assistantItems) {
                   const chunks = splitMarkdownChunks(
