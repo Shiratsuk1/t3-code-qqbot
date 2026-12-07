@@ -20,6 +20,7 @@ test('publish MCP handler supports initialize, ping, tools/list, tools/call, and
 
   const listRes = (await handleMcpRequest({ id: 2, method: 'tools/list' }, async () => ({}))) as any;
   assert.equal(listRes.result.tools[0].name, MEDIA_TOOL_DEFINITION.name);
+  assert.match(listRes.result.tools[0].description, /仅当用户明确要求.*发送到 QQ/);
 
   const okCall = (await handleMcpRequest(
     { id: 3, method: 'tools/call', params: { name: 'qqbot_send_media', arguments: { path: 'a.png' } } },
@@ -89,6 +90,7 @@ test('createMediaPublisher exposes close(), sanitizes caption, skips corrupted .
   await mkdir(subdir, { recursive: true });
   await mkdir(stateDir, { recursive: true });
   await writeFile(join(workspace, 'chart.png'), Buffer.from('89504e470d0a1a0a0000', 'hex'));
+  await writeFile(join(workspace, '报告.docx'), 'test document');
   await writeFile(join(workspace, 'empty.png'), Buffer.alloc(0));
   const hugeSilk = join(workspace, 'huge.silk');
   const fh = await open(hugeSilk, 'w');
@@ -147,7 +149,7 @@ test('createMediaPublisher exposes close(), sanitizes caption, skips corrupted .
   let closedCount = 0;
   let activeMode: 'normal' | 'none' = 'normal';
   const loggedErrors: string[] = [];
-  const sentPayloads: { content?: string; fileName: string }[] = [];
+  const sentPayloads: { content?: string; fileName: string; fileType: number }[] = [];
   let failSendWith: Error | null = null;
 
   const publisher = createMediaPublisher(config, {
@@ -173,7 +175,7 @@ test('createMediaPublisher exposes close(), sanitizes caption, skips corrupted .
     },
     async sendMedia(payload) {
       if (failSendWith) throw failSendWith;
-      sentPayloads.push({ content: payload.content, fileName: payload.fileName });
+      sentPayloads.push({ content: payload.content, fileName: payload.fileName, fileType: payload.fileType });
       return { message: { id: 'qq-msg-1' } };
     },
   });
@@ -189,6 +191,14 @@ test('createMediaPublisher exposes close(), sanitizes caption, skips corrupted .
     assert.match(loggedErrors[0], /跳过损坏的运行路由文件/);
     assert.equal(sentPayloads.length, 1);
     assert.equal(sentPayloads[0].content, '请查收 「报告」 及 127.0.0.1:3773/health');
+
+    const docx = await handleMcpRequest({
+      id: 7,
+      method: 'tools/call',
+      params: { name: 'qqbot_send_media', arguments: { path: join(workspace, '报告.docx') } },
+    }, publisher);
+    assert.deepEqual(docx, { jsonrpc: '2.0', id: 7, result: { content: [{ type: 'text', text: 'File "报告.docx" delivered to QQ.' }] } });
+    assert.equal(sentPayloads[1].fileType, 4);
 
     // 2. QQ API failure uses formatQQApiError (retaining httpStatus & bizCode) + Chinese hint
     failSendWith = new ApiError('bad media', 400, '/v2/users/U1/files', 304023, 'invalid file');

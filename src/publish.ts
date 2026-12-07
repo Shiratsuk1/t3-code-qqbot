@@ -10,7 +10,7 @@ import type { PersistedRunRecord, ResolvedBinding, ResolvedPluginConfig } from '
 
 export const MEDIA_TOOL_DEFINITION = {
   name: 'qqbot_send_media',
-  description: 'Send a local file from the bound QQ workspace back to the active QQ conversation.',
+  description: '仅当用户明确要求把文件发送到 QQ 或当前 QQ 对话时使用。将绑定工作区内的文档（包括 .docx）、图片、视频或语音作为真正的 QQ 附件上传。用户只要求生成文件、查看路径或提供 T3 链接时，不调用此工具。发送成功后再告知用户。',
   inputSchema: {
     type: 'object',
     required: ['path'],
@@ -18,11 +18,11 @@ export const MEDIA_TOOL_DEFINITION = {
     properties: {
       path: {
         type: 'string',
-        description: 'Local output file path inside the current bound T3 workspace.',
+        description: '绑定工作区内的本地文件路径，可用相对路径或绝对路径。请填写文件路径，不填 T3 链接或 file:// URL。',
       },
       caption: {
         type: 'string',
-        description: 'Optional caption accompanying the file.',
+        description: '随附件发送的可选说明。',
       },
     },
   },
@@ -110,7 +110,7 @@ export function createMediaPublisher(config: ResolvedPluginConfig, deps: MediaPu
 
     const activeMatches: { route: PersistedRunRecord; workspace: string }[] = [];
 
-    for (const { binding, workspace } of matchingBindings) {
+    for (const { binding } of matchingBindings) {
       const threadId = await resolveBindingThreadId(config, binding);
       if (!threadId) continue;
       let runId: string | null | undefined;
@@ -141,7 +141,7 @@ export function createMediaPublisher(config: ResolvedPluginConfig, deps: MediaPu
         continue;
       }
       if (route.thread === threadId && route.runId === runId && route.scopeHash === binding.scopeHash) {
-        activeMatches.push({ route, workspace });
+        activeMatches.push({ route, workspace: binding.workspace });
       }
     }
 

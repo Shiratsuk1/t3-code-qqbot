@@ -215,20 +215,23 @@ test('formatUserFacingBridgeError surfaces actionable Chinese reasons for every 
   assert.doesNotMatch(formattedConn, /https?:\/\//);
 });
 
-test('observeRun sanitizes T3 internal links in C2C stream and completes in 1 bubble with 0 fallback sendText calls', async () => {
+test('observeRun renders T3 and file links as text without uploading files', async () => {
   const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-stream-ok-'));
+  const document = join(dir, 'report.docx');
+  await writeFile(document, 'test document');
   const config = parseConfig(
     {
       stateDir: join(dir, 'state'),
       t3: { origin: 'http://127.0.0.1:3773' },
       bridge: { host: '127.0.0.1', port: 18999 },
-      bindings: [],
+      bindings: [{ scope: 'c2c:USER_1', workspace: dir, threadId: 'thread-1' }],
     },
     join(dir, 'config.json'),
   );
 
   const streamFrames: StreamMessageRequest[] = [];
   const fallbackTexts: string[] = [];
+  let uploads = 0;
 
   const runtime = await createBridgeRuntime(
     config,
@@ -245,6 +248,10 @@ test('observeRun sanitizes T3 internal links in C2C stream and completes in 1 bu
         fallbackTexts.push(text);
         return { id: 'plain-1' };
       },
+      sendMedia: async () => {
+        uploads++;
+        return { message: { id: 'file' } };
+      },
       readReplyImpl: async (_origin, _token, _threadId, _runId, opts = {}) => {
         const now = new Date().toISOString();
         opts.onUpdate?.({
@@ -253,7 +260,7 @@ test('observeRun sanitizes T3 internal links in C2C stream and completes in 1 bu
           updatedAt: now,
         });
         await new Promise(resolve => setTimeout(resolve, 15));
-        const finalText = '请看 [hi](t3-thread://v2/demo-thread-001/mcp:123)，已完成。';
+        const finalText = `请看 [hi](t3-thread://v2/demo-thread-001/mcp:123) 和 [报告](${pathToFileURL(document).href})，已完成。`;
         await opts.onMessage?.({
           id: 'item-1',
           text: finalText,
@@ -281,6 +288,7 @@ test('observeRun sanitizes T3 internal links in C2C stream and completes in 1 bu
     );
 
     assert.equal(fallbackTexts.length, 0);
+    assert.equal(uploads, 0);
     assert.ok(streamFrames.length >= 2, `expected >= 2 stream frames, got ${streamFrames.length}`);
     for (const frame of streamFrames) {
       assert.doesNotMatch(frame.content_raw, /t3-thread:\/\//);
@@ -293,7 +301,7 @@ test('observeRun sanitizes T3 internal links in C2C stream and completes in 1 bu
     assert.equal(last.input_state, StreamInputState.DONE);
     assert.equal(last.stream_msg_id, 'stream-bubble-1');
     assert.equal(last.msg_seq, first.msg_seq);
-    assert.equal(last.content_raw, '请看 「hi」，已完成。');
+    assert.equal(last.content_raw, '请看 「hi」 和 「报告」，已完成。');
   } finally {
     await runtime.close();
     await rm(dir, { recursive: true, force: true });
@@ -1176,8 +1184,7 @@ test('bridge serializes inbound dispatch per scope, accepts pure-quote & unknown
     ) {
       await new Promise(r => setTimeout(r, 15));
     }
-    assert.deepEqual(dispatchedTexts.map(text => text.split('\n\n')[0]), ['[引用消息] 纯引用第一条', '第二条文本']);
-    assert.ok(dispatchedTexts.every(text => text.includes('[QQ 文件回传]') && text.includes('file:///')));
+    assert.deepEqual(dispatchedTexts, ['[引用消息] 纯引用第一条', '第二条文本']);
     assert.ok(sentTexts.some(t => t.includes('已加入队列，等待当前任务完成')));
 
     // Finishing run 1 while run 2 is still active must NOT trigger autoSettleThread yet
@@ -1408,53 +1415,6 @@ test('bridge steers active run without queued notice, follows unread-steer reque
     assert.equal(sentTexts.some(t => t.includes('已加入队列')), false);
     assert.equal(sentTexts.some(t => t.includes('任务处理中')), false);
     assert.deepEqual(sentTexts, ['第一轮答复', '未读 steer 续跑答复']);
-  } finally {
-    await runtime.close();
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test('bridge relays a linked workspace document once and skips code examples and files outside the workspace', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 't3-qqbot-reply-file-'));
-  const workspace = join(dir, 'project');
-  await mkdir(workspace);
-  const document = join(workspace, '活动 剧本.docx');
-  const example = join(workspace, 'example.docx');
-  const outside = join(dir, 'outside.docx');
-  await Promise.all([document, example, outside].map(path => writeFile(path, 'document contents')));
-  const link = (path: string) => `[剧本](${pathToFileURL(path).href})`;
-  const body = [link(document), link(document), `\`${link(example)}\``, link(outside)].join('\n');
-  const delivered: string[] = [];
-  const media: { fileName: string; fileType: number; targetId: string }[] = [];
-  const config = parseConfig({
-    stateDir: join(dir, 'state'),
-    t3: { origin: 'http://127.0.0.1:3773' },
-    bridge: { host: '127.0.0.1', port: 18999 },
-    bindings: [{ scope: 'c2c:U_FILES', workspace, threadId: 'thread-files' }],
-  }, join(dir, 'config.json'));
-  const runtime = await createBridgeRuntime(config, { appId: 'app', appSecret: 'secret', bridgeSecret: 'token' }, {
-    listen: false,
-    withReadSession: fn => fn('test-token'),
-    sendText: async (_reply, text) => {
-      delivered.push(text);
-      return { id: 'text' };
-    },
-    sendMedia: async ({ fileName, fileType, target }) => {
-      media.push({ fileName, fileType, targetId: target.targetId });
-      return { message: { id: 'file' } };
-    },
-    readReplyImpl: async (_origin, _token, _thread, _run, opts = {}) => {
-      const updatedAt = new Date().toISOString();
-      await opts.onMessage?.({ id: 'item-1', text: body, updatedAt });
-      await opts.onMessage?.({ id: 'item-2', text: link(document), updatedAt });
-      return { body, status: 'completed', completedAt: updatedAt, lastBodyAt: Date.now(), backgroundTaskIds: [] };
-    },
-  });
-  try {
-    await runtime.observeRun('key', { scope: 'c2c', targetId: 'U_FILES', msgId: 'msg' }, 'thread-files', 'run-files', undefined, false);
-    assert.deepEqual(media, [{ fileName: '活动 剧本.docx', fileType: 4, targetId: 'U_FILES' }]);
-    assert.ok(delivered.some(text => text.includes('有文件未能发送')));
-    assert.ok(!delivered.join('\n').includes(pathToFileURL(outside).href));
   } finally {
     await runtime.close();
     await rm(dir, { recursive: true, force: true });

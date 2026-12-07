@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { closeSync, existsSync, fstatSync, openSync, renameSync, unlinkSync, writeSync } from 'node:fs';
-import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
@@ -672,62 +672,52 @@ async function installAntigravityMcp(
   await rename(`${mcpFile}.next`, mcpFile);
 }
 
-async function configureOrPrintMediaMcp(options: {
+export async function configureOrPrintMediaMcp(options: {
   config: Pick<ResolvedPluginConfig, 'configPath' | 't3'>;
   autoInstall: boolean;
   providerInstanceId?: string;
-  threadId?: string;
 }): Promise<void> {
   const publishEntry = getSiblingEntry('publish');
   const mcpServerEntry = { command: process.execPath, args: [publishEntry, options.config.configPath] };
   const t3Home = options.config.t3.home || process.env.T3CODE_HOME || join(homedir(), '.t3');
 
   if (options.autoInstall) {
-    if (options.providerInstanceId?.startsWith('antigravity')) {
+    const t3Cli = new T3Cli(options.config.t3);
+    const observer = new Observer(
+      options.config.t3.origin,
+      () => t3Cli.issueSession({ scopes: ['orchestration:read'], subject: 'mcp-client', ttl: '5m', label: 'T3 QQBot media setup' }),
+      id => t3Cli.revokeSession(id),
+    );
+    const { providers } = await observer.call<{
+      providers: { providerInstanceId: string; driverKind: string }[];
+    }>('orchestrator_capabilities', {}).finally(() => observer.close().catch(() => {}));
+    const instances = providers.filter(provider =>
+      provider.driverKind === 'antigravity' &&
+      (!options.providerInstanceId || provider.providerInstanceId === options.providerInstanceId),
+    );
+    for (const instance of instances) {
       const mcpFile = join(
         t3Home,
         'userdata',
         'providers',
         'antigravity',
-        digest(options.providerInstanceId),
+        digest(instance.providerInstanceId),
         'config',
         'mcp_config.json',
       );
       await installAntigravityMcp(mcpFile, mcpServerEntry);
       console.log(`已自动将 "qqbot-media" MCP 服务注册到：${mcpFile}`);
-    } else {
-      const agyRoot = join(t3Home, 'userdata', 'providers', 'antigravity');
-      const agyDirs = await readdir(agyRoot, { withFileTypes: true })
-        .then(entries => entries.filter(e => e.isDirectory()).map(e => e.name))
-        .catch(() => [] as string[]);
-      if (!options.threadId && agyDirs.length === 1) {
-        const mcpFile = join(agyRoot, agyDirs[0], 'config', 'mcp_config.json');
-        await installAntigravityMcp(mcpFile, mcpServerEntry);
-        console.log(`已自动将 "qqbot-media" MCP 服务注册到：${mcpFile}`);
-      } else {
-        if (!options.threadId && agyDirs.length > 1) {
-          console.log(
-            `\n在 ${agyRoot} 下检测到 ${agyDirs.length} 个 Antigravity Provider 实例。请搭配 --thread <会话ID> 与 --install-media-mcp 自动注册到指定实例，或手动添加下方配置：`,
-          );
-        } else {
-          console.log('\n请按你的 Provider 类型手动注册 "qqbot-media" MCP 服务：');
-        }
-        console.log('\nClaude Code / JSON 格式 MCP 客户端：');
-        console.log(JSON.stringify({ mcpServers: { 'qqbot-media': mcpServerEntry } }, null, 2));
-        console.log('\nCodex CLI（~/.codex/config.toml）：');
-        console.log(`[mcp_servers.qqbot-media]`);
-        console.log(`command = ${JSON.stringify(mcpServerEntry.command)}`);
-        console.log(`args = ${JSON.stringify(mcpServerEntry.args)}`);
-      }
     }
+    if (instances.length > 0 && options.providerInstanceId) return;
+    console.log('\n其他 Provider 可按下方格式注册 "qqbot-media" MCP 服务。');
   } else {
     console.log('\n可选：如需让 AI 代理将图片/文件回传到 QQ，可带 --install-media-mcp 重新运行 bind，或手动添加下方 MCP 配置：');
-    console.log(JSON.stringify({ mcpServers: { 'qqbot-media': mcpServerEntry } }, null, 2));
-    console.log('\nCodex CLI（~/.codex/config.toml）：');
-    console.log(`[mcp_servers.qqbot-media]`);
-    console.log(`command = ${JSON.stringify(mcpServerEntry.command)}`);
-    console.log(`args = ${JSON.stringify(mcpServerEntry.args)}`);
   }
+  console.log(JSON.stringify({ mcpServers: { 'qqbot-media': mcpServerEntry } }, null, 2));
+  console.log('\nCodex CLI（~/.codex/config.toml）：');
+  console.log(`[mcp_servers.qqbot-media]`);
+  console.log(`command = ${JSON.stringify(mcpServerEntry.command)}`);
+  console.log(`args = ${JSON.stringify(mcpServerEntry.args)}`);
 }
 
 async function cmdBind(configPath: string, flags: Map<string, string | boolean>): Promise<void> {
@@ -821,7 +811,6 @@ async function cmdBind(configPath: string, flags: Map<string, string | boolean>)
     config,
     autoInstall: installMediaMcp,
     providerInstanceId,
-    threadId: threadId || undefined,
   });
   console.log('\n请重启桥接或后台守护服务（如 t3-qqbot service restart）使新绑定生效。');
   console.log('如已打开 T3 会话，请重启或新开会话以刷新 qqbot_send_media MCP 缓存。');

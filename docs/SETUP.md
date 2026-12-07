@@ -217,13 +217,11 @@ QQ 开放平台后台不会直接显示你个人账号对应的 `user_openid`。
 
 ## 7. （可选）启用 `qqbot_send_media` 让 AI 回传图片/文件
 
-QQ 发起的任务可直接回传文件。让 AI 把文件保存到绑定工作区，并在回复里用 Markdown 链接指向它的绝对 `file:///` URL。桥接器会把该文件发到本次 QQ 对话，适用于 `.docx` 等普通文件，也无需注册媒体 MCP。桌面端上传的原始附件仍由 T3 保管，只有助手明确链接且位于绑定工作区的文件才会走这条回传链路。
-
 加上 `--install-media-mcp` 参数后：
 
 - **Antigravity Provider**：
-  - 传入 `--thread <threadId>` 时（或本机仅存在单个 Antigravity Provider 实例时），`bind` 会自动把 `qqbot-media` 注册到 `~/.t3/userdata/providers/antigravity/<instanceHash>/config/mcp_config.json`（并自动备份原文件为 `.pre-t3-qqbot`）。
-  - 若本机有多个 Antigravity 账号实例且未传 `--thread`，请按提示带上 `--thread <threadId>` 再执行一次 `bind` 即可精确定位对应实例。
+  - 传入 `--thread <threadId>` 时，`bind` 会为该会话使用的 Antigravity 实例注册工具。仅传 `--workspace` 或通过 `config` 菜单的绑定管理启用时，会为本机 T3 报告的 Antigravity 实例注册工具。
+  - 工具注册到 `~/.t3/userdata/providers/antigravity/<instanceHash>/config/mcp_config.json`，已有配置会备份为 `.pre-t3-qqbot`。
 - **Claude Code / 其他 JSON MCP 客户端**：将 `bind` 打印的 JSON 片段加入 MCP 配置：
   ```json
   {
@@ -245,7 +243,7 @@ QQ 发起的任务可直接回传文件。让 AI 把文件保存到绑定工作�
   args = ["/path/to/t3-code-qqbot/dist/publish.mjs", "/path/to/config.json"]
   ```
 
-配置完成后，请**重启或新开 T3 会话**（以刷新 `qqbot_send_media` MCP 缓存）；之后你在 QQ 里让 AI「画张图发给我」或「把生成的报告发到 QQ」，AI 调用 `qqbot_send_media({ path: "output.png" })` 即可直接把工作区内的文件发回当前 QQ 对话。
+配置完成后，请**重启或新开 T3 会话**以刷新工具。在 QQ 里明确要求「把生成的报告作为文件发到 QQ」，助手可调用 `qqbot_send_media({ path: "报告.docx" })` 把文件作为附件发到当前 QQ 对话。仅生成文件或在回复中引用文件链接不会触发上传。工具说明通过 MCP 提供，QQ 用户消息正文不会附加工具说明。
 
 > **安全边界**：`qqbot_send_media` 严格限制只能发送当前绑定工作区目录内的文件（按 QQ 官方分片上传上限校验：图片 30 MiB、语音 20 MiB、`.mp4` 视频与普通文件 100 MiB；可在 `config.json` 的 `attachments.maxOutboundBytes` 中进一步收紧上限，最大不超过 `100 MiB`），拒绝 `../` 越界及 Windows UNC 路径；且该 MCP 进程仅需 `appId`/`appSecret`，不需要 `bridgeSecret`。
 
