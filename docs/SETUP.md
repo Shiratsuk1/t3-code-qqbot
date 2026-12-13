@@ -243,7 +243,7 @@ QQ 开放平台后台不会直接显示你个人账号对应的 `user_openid`。
   args = ["/path/to/t3-code-qqbot/dist/publish.mjs", "/path/to/config.json"]
   ```
 
-配置完成后，请**重启或新开 T3 会话**以刷新工具。在 QQ 里明确要求「把生成的报告作为文件发到 QQ」，助手可调用 `qqbot_send_media({ path: "报告.docx" })` 把文件作为附件发到当前 QQ 对话。仅生成文件或在回复中引用文件链接不会触发上传。工具说明通过 MCP 提供，QQ 用户消息正文不会附加工具说明。
+配置完成后，请**重启或新开 T3 会话**以刷新工具。在 QQ 里明确要求「把生成的报告作为文件发到 QQ」，助手可调用 `qqbot_send_media({ path: "报告.docx" })` 把文件作为附件发到当前 QQ 对话。也可以直接在助手回复中使用 Markdown 链接，如 `[报告.docx](file:///工作区/报告.docx)`。桥接器会把绑定工作区内的文件作为附件发送，正文仅显示链接标题。请在链接和 MCP 中任选一种方式，避免重复发送。仅生成文件或在代码块中展示链接不会触发上传。工具说明通过 MCP 提供，QQ 用户消息正文不会附加工具说明。
 
 > **安全边界**：`qqbot_send_media` 严格限制只能发送当前绑定工作区目录内的文件（按 QQ 官方分片上传上限校验：图片 30 MiB、语音 20 MiB、`.mp4` 视频与普通文件 100 MiB；可在 `config.json` 的 `attachments.maxOutboundBytes` 中进一步收紧上限，最大不超过 `100 MiB`），拒绝 `../` 越界及 Windows UNC 路径；且该 MCP 进程仅需 `appId`/`appSecret`，不需要 `bridgeSecret`。
 

@@ -1030,6 +1030,7 @@ export async function copyStagedAttachment(
 export type SanitizeOutboundQQTextOptions = {
   streaming?: boolean;
   stripAllMarkdownLinks?: boolean;
+  onLocalFileLink?: (url: string) => void;
 };
 
 const URI_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
@@ -1281,6 +1282,9 @@ function tryParseMarkdownLink(
   const isPublicScheme = PUBLIC_LINK_SCHEMES.has(scheme);
 
   const buildReplacement = (rawDest: string, fullSlice: string): string => {
+    if (scheme === 'file' && /^file:\/\/\/(?!\/)/i.test(rawDest)) {
+      options.onLocalFileLink?.(rawDest);
+    }
     const nonPublicHttp = isPublicScheme && isNonPublicHttpUrl(rawDest);
     const shouldRewrite = !isPublicScheme || nonPublicHttp || Boolean(options.stripAllMarkdownLinks);
     if (!shouldRewrite) return fullSlice;
