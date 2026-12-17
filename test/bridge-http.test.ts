@@ -136,18 +136,47 @@ test('startTypingKeepalive fires immediately for C2C, refreshes on interval, ski
   assert.equal(groupCalls, 0);
 });
 
-test('buildInboundMessageText preserves QQ voice ASR transcripts and falls back cleanly for audio-only turns', () => {
+test('buildInboundMessageText respects voiceTranscriptMode (fallback vs always) and falls back cleanly for audio-only turns', () => {
+  // Default 'fallback' mode: native audio uploaded -> omit QQ ASR text to avoid text-anchoring bias
   assert.equal(
     buildInboundMessageText('', [{ url: 'https://qqbot.ugcimg.cn/a.wav', asr_refer_text: '你好呀' }], [
       { mimeType: 'audio/wav' },
     ]),
-    '[语音转写参考] 你好呀',
+    '[语音消息]',
   );
   assert.equal(
     buildInboundMessageText('附言', [{ url: 'https://qqbot.ugcimg.cn/a.wav', asr_refer_text: '第一段' }], [
       { mimeType: 'audio/wav' },
     ]),
-    '附言\n\n[语音转写参考] 第一段',
+    '附言',
+  );
+  // Default 'fallback' mode: audio NOT uploaded (e.g., download failed) -> preserve QQ ASR transcript as fallback
+  assert.equal(
+    buildInboundMessageText('', [{ url: 'https://qqbot.ugcimg.cn/a.wav', asr_refer_text: '你好呀' }], []),
+    '[语音转写参考] 你好呀',
+  );
+  // Explicit 'always' mode: include QQ ASR transcript alongside native audio with audio-priority hint
+  assert.equal(
+    buildInboundMessageText(
+      '',
+      [{ url: 'https://qqbot.ugcimg.cn/a.wav', asr_refer_text: '你好呀' }],
+      [{ mimeType: 'audio/wav' }],
+      [],
+      undefined,
+      'always',
+    ),
+    '[语音转写参考（仅供参考，若支持原生音频请以所附音频原声为准）] 你好呀',
+  );
+  assert.equal(
+    buildInboundMessageText(
+      '附言',
+      [{ url: 'https://qqbot.ugcimg.cn/a.wav', asr_refer_text: '第一段' }],
+      [{ mimeType: 'audio/wav' }],
+      [],
+      undefined,
+      'always',
+    ),
+    '附言\n\n[语音转写参考（仅供参考，若支持原生音频请以所附音频原声为准）] 第一段',
   );
   assert.equal(
     buildInboundMessageText('', [{ url: 'https://qqbot.ugcimg.cn/a.wav' }], [{ mimeType: 'audio/wav' }]),

@@ -70,6 +70,8 @@ export type T3Config = {
   muteMobileCompletionThreadId?: string;
 };
 
+export type VoiceTranscriptMode = 'fallback' | 'always';
+
 export type BridgeConfig = {
   host?: string;
   port: number;
@@ -78,6 +80,12 @@ export type BridgeConfig = {
   autoSettleThread?: boolean;
   enableSlashCommands?: boolean;
   enableStreaming?: boolean;
+  /**
+   * Controls whether QQ's `asr_refer_text` transcript is appended to inbound voice messages:
+   * - `'fallback'` (default): send native audio attachment cleanly without ASR text; only include ASR text when audio download/upload fails.
+   * - `'always'`: always append QQ ASR text as reference alongside the native audio attachment.
+   */
+  voiceTranscriptMode?: VoiceTranscriptMode;
   testStaging?: string;
 };
 
@@ -142,6 +150,7 @@ export type ResolvedPluginConfig = {
     autoSettleThread: boolean;
     enableSlashCommands: boolean;
     enableStreaming: boolean;
+    voiceTranscriptMode: VoiceTranscriptMode;
     testStaging?: string;
   };
   gateway: {

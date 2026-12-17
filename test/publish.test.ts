@@ -129,6 +129,7 @@ test('createMediaPublisher exposes close(), sanitizes caption, skips corrupted .
       autoSettleThread: true,
       enableSlashCommands: true,
       enableStreaming: true,
+      voiceTranscriptMode: 'fallback',
     },
     gateway: { bridgeUrl: 'http://127.0.0.1:8787', requireMentionInGroup: true, stripPrefix: '' },
     attachmentHosts: [],

@@ -77,6 +77,7 @@ import type {
   ResolvedBinding,
   ResolvedPluginConfig,
   Target,
+  VoiceTranscriptMode,
 } from './types.ts';
 
 export type LocalFallbackAttachment = {
@@ -99,6 +100,7 @@ export function buildInboundMessageText(
   uploadedAttachments: readonly Pick<NativeAttachment, 'mimeType'>[] = [],
   localFallbackFiles: readonly LocalFallbackAttachment[] = [],
   quote?: InboundQuote,
+  voiceTranscriptMode: VoiceTranscriptMode = 'fallback',
 ): string {
   const parts: string[] = [];
   if (quote && (quote.text?.trim() || quote.attachmentSummary?.trim())) {
@@ -109,13 +111,18 @@ export function buildInboundMessageText(
   const trimmed = (content ?? '').trim();
   if (trimmed) parts.push(trimmed);
 
-  const transcripts = attachments
-    .map(att => att.asr_refer_text?.trim() ?? '')
-    .filter(Boolean);
-  if (transcripts.length === 1) {
-    parts.push(`[语音转写参考] ${transcripts[0]}`);
-  } else if (transcripts.length > 1) {
-    parts.push(transcripts.map((t, idx) => `[语音 ${idx + 1} 转写参考] ${t}`).join('\n'));
+  const hasUploadedAudio = uploadedAttachments.some(att => att.mimeType.toLowerCase().startsWith('audio/'));
+  const includeTranscripts = voiceTranscriptMode === 'always' || !hasUploadedAudio;
+  if (includeTranscripts) {
+    const transcripts = attachments
+      .map(att => att.asr_refer_text?.trim() ?? '')
+      .filter(Boolean);
+    const hintSuffix = hasUploadedAudio ? '（仅供参考，若支持原生音频请以所附音频原声为准）' : '';
+    if (transcripts.length === 1) {
+      parts.push(`[语音转写参考${hintSuffix}] ${transcripts[0]}`);
+    } else if (transcripts.length > 1) {
+      parts.push(transcripts.map((t, idx) => `[语音 ${idx + 1} 转写参考${hintSuffix}] ${t}`).join('\n'));
+    }
   }
 
   if (localFallbackFiles.length > 0) {
@@ -129,7 +136,7 @@ export function buildInboundMessageText(
   }
 
   if (parts.length > 0) return parts.join('\n\n');
-  if (uploadedAttachments.some(att => att.mimeType.toLowerCase().startsWith('audio/'))) {
+  if (hasUploadedAudio) {
     return '[语音消息]';
   }
   return '';
@@ -1812,6 +1819,7 @@ export async function createBridgeRuntime(
             uploadedAttachments,
             localFallbackFiles,
             event.quote,
+            config.bridge.voiceTranscriptMode,
           );
           const withDispatchSession =
             options.withReadSession ??

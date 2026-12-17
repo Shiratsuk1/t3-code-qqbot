@@ -160,6 +160,12 @@ export function parseConfig(raw: RawPluginConfig, configPath: string): ResolvedP
   if (raw.bridge?.enableStreaming !== undefined && typeof raw.bridge.enableStreaming !== 'boolean') {
     throw new Error(`无效的 bridge.enableStreaming（${String(raw.bridge.enableStreaming)}）；应为布尔值 true 或 false。`);
   }
+  const voiceTranscriptMode = raw.bridge?.voiceTranscriptMode ?? 'fallback';
+  if (voiceTranscriptMode !== 'fallback' && voiceTranscriptMode !== 'always') {
+    throw new Error(
+      `无效的 bridge.voiceTranscriptMode（${String(voiceTranscriptMode)}）；应为 "fallback" 或 "always"。`,
+    );
+  }
   const rawBindings = Array.isArray(raw.bindings) ? raw.bindings : [];
   const bindings: ResolvedBinding[] = rawBindings.map((binding, index) => {
     if (!binding || typeof binding !== 'object' || typeof binding.scope !== 'string' || !binding.scope.trim()) {
@@ -303,6 +309,7 @@ export function parseConfig(raw: RawPluginConfig, configPath: string): ResolvedP
       autoSettleThread: Boolean(raw.bridge?.autoSettleThread),
       enableSlashCommands: raw.bridge?.enableSlashCommands ?? true,
       enableStreaming: raw.bridge?.enableStreaming ?? true,
+      voiceTranscriptMode,
       testStaging: raw.bridge?.testStaging ? resolveRelative(configDir, raw.bridge.testStaging) : undefined,
     },
     gateway: {

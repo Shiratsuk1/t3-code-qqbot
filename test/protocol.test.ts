@@ -255,6 +255,22 @@ test('saveAttachment validates allowlist, streams >12 MiB files, fast-rejects Co
     assert.equal(okDocx.format, 'docx');
     assert.equal(okDocx.fileName, '演讲稿.docx');
 
+    // Voice downloaded via voice_wav_url has WAV bytes even when QQ original filename ends with .silk / .amr
+    const transcodedWavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00');
+    const okVoiceWav = await saveAttachment(
+      { url: 'https://qqbot.ugcimg.cn/transcoded.wav', filename: 'voice.silk', content_type: 'voice' },
+      dir,
+      10,
+      [],
+      {
+        fetchImpl: async () =>
+          new Response(transcodedWavBytes, { status: 200, headers: { 'content-type': 'audio/wav' } }),
+        lookupImpl: async () => [{ address: '183.3.226.35' }],
+      },
+    );
+    assert.equal(okVoiceWav.format, 'wav');
+    assert.equal(okVoiceWav.fileName, 'voice.wav');
+
     await assert.rejects(
       () =>
         saveAttachment({ url: 'https://rebind.example.com/secret' }, dir, 6, [], {

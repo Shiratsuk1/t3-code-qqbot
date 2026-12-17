@@ -133,6 +133,14 @@ export function applyConfigSet(raw: RawPluginConfig, key: string, value: string)
     case 'bridge.enableStreaming':
       next.bridge.enableStreaming = parseBool(value);
       break;
+    case 'bridge.voiceTranscriptMode': {
+      const normalized = value.trim().toLowerCase();
+      if (normalized !== 'fallback' && normalized !== 'always') {
+        throw new Error(`无效的配置项 bridge.voiceTranscriptMode（"${value}"）；应为 "fallback" 或 "always"。`);
+      }
+      next.bridge.voiceTranscriptMode = normalized;
+      break;
+    }
     case 'gateway.bridgeUrl':
       next.gateway.bridgeUrl = value.trim();
       break;
@@ -170,7 +178,7 @@ export function applyConfigSet(raw: RawPluginConfig, key: string, value: string)
       break;
     default:
       throw new Error(
-        `未知的配置键 "${key}"。支持的键名：stateDir, credentialsFile, t3.origin, t3.executable, t3.home, t3.muteMobileCompletionThreadId, bridge.host, bridge.port, bridge.maxMessageChars, bridge.proactiveBackgroundReports, bridge.autoSettleThread, bridge.enableSlashCommands, bridge.enableStreaming, gateway.bridgeUrl, gateway.requireMentionInGroup, gateway.stripPrefix, attachments.maxInboundBytes, attachments.maxOutboundBytes, attachments.maxPerMessage, attachments.downloadIdleTimeoutMs, attachments.downloadTotalTimeoutMs, attachments.uploadTimeoutMs`,
+        `未知的配置键 "${key}"。支持的键名：stateDir, credentialsFile, t3.origin, t3.executable, t3.home, t3.muteMobileCompletionThreadId, bridge.host, bridge.port, bridge.maxMessageChars, bridge.proactiveBackgroundReports, bridge.autoSettleThread, bridge.enableSlashCommands, bridge.enableStreaming, bridge.voiceTranscriptMode, gateway.bridgeUrl, gateway.requireMentionInGroup, gateway.stripPrefix, attachments.maxInboundBytes, attachments.maxOutboundBytes, attachments.maxPerMessage, attachments.downloadIdleTimeoutMs, attachments.downloadTotalTimeoutMs, attachments.uploadTimeoutMs`,
       );
   }
   return next;

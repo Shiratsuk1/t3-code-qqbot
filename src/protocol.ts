@@ -242,6 +242,20 @@ export function sanitizeDisplayFileName(rawName: string | undefined, fallback: s
   return chosen.length > 200 ? chosen.slice(-200) : chosen;
 }
 
+function alignFileNameExtension(fileName: string, detectedExtension: string): string {
+  const normalizedExt = detectedExtension.replace(/^\.+/, '').toLowerCase();
+  if (!normalizedExt || normalizedExt === 'bin') return fileName;
+  const currentExt = extname(fileName).toLowerCase();
+  const targetExt = `.${normalizedExt}`;
+  if (currentExt === targetExt) return fileName;
+  if ((currentExt === '.jpeg' && targetExt === '.jpg') || (currentExt === '.jpg' && targetExt === '.jpeg')) {
+    return fileName;
+  }
+  const stem = currentExt ? fileName.slice(0, -currentExt.length) : fileName;
+  const aligned = `${stem || 'attachment'}${targetExt}`;
+  return aligned.length > 200 ? `${aligned.slice(0, 200 - targetExt.length)}${targetExt}` : aligned;
+}
+
 function stripTrailingDots(host: string): string {
   return host.replace(/\.+$/, '');
 }
@@ -984,11 +998,15 @@ export async function saveAttachment(
       const finalName = `${index}-${hasher.digest('hex').slice(0, 12)}.${extension}`;
       const finalPath = join(directory, finalName);
       await rename(partPath, finalPath);
+      const displayName = alignFileNameExtension(
+        sanitizeDisplayFileName(item.filename, finalName),
+        extension,
+      );
       return {
         path: finalPath,
         format: extension,
         sizeBytes: size,
-        fileName: sanitizeDisplayFileName(item.filename, finalName),
+        fileName: displayName,
       };
     } catch (error) {
       await reader.cancel().catch(() => {});
