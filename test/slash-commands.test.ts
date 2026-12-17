@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { existsSync } from 'node:fs';
@@ -6,6 +7,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
 import { parseConfig } from '../src/config.ts';
 import type { Observer } from '../src/observe.ts';
 import {
@@ -14,6 +16,7 @@ import {
   detectInstallMode,
   extractUnknownSlashCommand,
   formatGitUpdateError,
+  GITHUB_COMMIT_MARKER_FILE,
   handleSelfUpdate,
   normalizeEffortValueForOption,
   parseLogCommandArgs,
@@ -470,17 +473,19 @@ test('createSlashCommandHandler executes /model, /think, /provider, /status, /ne
 
     // P2-7: /update single-flight mutex blocks concurrent clicks
     const updateReplies: string[] = [];
-    let releaseRegistry!: () => void;
-    const registryServer = createServer((_req, res) => {
+    const mockSha = '1111111111111111111111111111111111111111';
+    await writeFile(join(dir, GITHUB_COMMIT_MARKER_FILE), `${mockSha}\n`, 'utf8');
+    let releaseGithubApi!: () => void;
+    const githubApiServer = createServer((_req, res) => {
       new Promise<void>(resolveRelease => {
-        releaseRegistry = resolveRelease;
+        releaseGithubApi = resolveRelease;
       }).then(() => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ version: '1.0.0' }));
+        res.end(JSON.stringify({ sha: mockSha }));
       });
     });
-    await new Promise<void>(r => registryServer.listen(0, '127.0.0.1', r));
-    const addr = registryServer.address();
+    await new Promise<void>(r => githubApiServer.listen(0, '127.0.0.1', r));
+    const addr = githubApiServer.address();
     assert.ok(addr && typeof addr === 'object');
     try {
       const updateDeps = {
@@ -499,20 +504,20 @@ test('createSlashCommandHandler executes /model, /think, /provider, /status, /ne
       const first = handleSelfUpdate(updateDeps, {
         pkgRoot: dir,
         currentVersion: '1.2.6',
-        registryUrl: `http://127.0.0.1:${addr.port}/latest`,
+        githubApiBaseUrl: `http://127.0.0.1:${addr.port}`,
       });
       // Give first update a tick to enter in-flight state
       await new Promise(r => setTimeout(r, 20));
       await handleSelfUpdate(updateDeps, {
         pkgRoot: dir,
         currentVersion: '1.2.6',
-        registryUrl: `http://127.0.0.1:${addr.port}/latest`,
+        githubApiBaseUrl: `http://127.0.0.1:${addr.port}`,
       });
       assert.match(updateReplies.at(-1)!, /已有更新任务正在进行中/);
-      releaseRegistry();
+      releaseGithubApi();
       await first;
     } finally {
-      await new Promise<void>(r => registryServer.close(() => r()));
+      await new Promise<void>(r => githubApiServer.close(() => r()));
     }
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -651,5 +656,109 @@ test('/log parses options, redacts secrets, reads rotated logs, delivers as file
     assert.match(fallbackReplies[0], /QQ stream error/);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('handleSelfUpdate pulls from GitHub main tarball for non-git installs, tracks commit marker, and preserves config', async () => {
+  const execFileAsync = promisify(execFile);
+  const root = await mkdtemp(join(tmpdir(), 't3-qqbot-gh-update-'));
+  try {
+    const pkgRoot = join(root, 'installed');
+    const srcWrap = join(root, 'src-wrap');
+    const remoteSha = 'abc1234567890abcdef1234567890abcdef12345';
+    const repoDir = join(srcWrap, `t3-code-qqbot-${remoteSha}`);
+    await mkdir(join(pkgRoot, 'dist'), { recursive: true });
+    await mkdir(repoDir, { recursive: true });
+
+    await writeFile(join(pkgRoot, 'package.json'), JSON.stringify({ name: 't3-code-qqbot', version: '1.2.8', dependencies: {} }));
+    await writeFile(join(pkgRoot, 'dist', 'bridge.mjs'), '// old-bridge\n');
+    await writeFile(join(pkgRoot, 'config.json'), '{"keep":true}\n');
+
+    await writeFile(
+      join(repoDir, 'package.json'),
+      JSON.stringify({
+        name: 't3-code-qqbot',
+        version: '1.2.8',
+        dependencies: {},
+        scripts: {
+          build: 'node -e "const fs=require(\'node:fs\');fs.mkdirSync(\'dist\',{recursive:true});fs.writeFileSync(\'dist/bridge.mjs\',\'// new-github-bridge\\n\');"',
+        },
+      }),
+    );
+
+    const tgzPath = join(root, 'release.tar.gz');
+    await execFileAsync('tar', ['-czf', tgzPath, '-C', srcWrap, `t3-code-qqbot-${remoteSha}`], { windowsHide: true });
+    const tgzBytes = await readFile(tgzPath);
+
+    const replies: string[] = [];
+    const restartInfos: { mode: string; toCommit?: string }[] = [];
+    let tarballDownloads = 0;
+    const mockFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith('/repos/Shiratsuk1/t3-code-qqbot/commits/main')) {
+        return new Response(JSON.stringify({ sha: remoteSha }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith(`/Shiratsuk1/t3-code-qqbot/tar.gz/${remoteSha}`)) {
+        tarballDownloads++;
+        return new Response(tgzBytes, { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    const cfg = parseConfig(
+      {
+        stateDir: join(root, 'state'),
+        t3: { origin: 'http://127.0.0.1:3773' },
+        bridge: { port: 18773 },
+        bindings: [],
+      },
+      join(root, 'config.json'),
+    );
+
+    const deps = {
+      config: cfg,
+      observer: {} as Observer,
+      stateDir: join(root, 'state'),
+      sendReply: async (text: string) => {
+        replies.push(text);
+      },
+      resolveActiveThread: async () => 't-1',
+      setActiveThreadOverride: async () => {},
+      rollbackTurns: async () => {
+        throw new Error('unused');
+      },
+      onBeforeUpdateRestart: async (info: { mode: string; toCommit?: string }) => {
+        restartInfos.push(info);
+      },
+    };
+
+    // 1. First update from GitHub downloads, builds, replaces dist/, writes marker, and preserves config.json
+    await handleSelfUpdate(deps, {
+      pkgRoot,
+      currentVersion: '1.2.8',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(tarballDownloads, 1);
+    assert.equal(await readFile(join(pkgRoot, 'dist', 'bridge.mjs'), 'utf8'), '// new-github-bridge\n');
+    assert.equal(await readFile(join(pkgRoot, 'config.json'), 'utf8'), '{"keep":true}\n');
+    assert.equal((await readFile(join(pkgRoot, GITHUB_COMMIT_MARKER_FILE), 'utf8')).trim(), remoteSha);
+    assert.equal(restartInfos.length, 1);
+    assert.equal(restartInfos[0].toCommit, 'abc1234');
+    assert.match(replies.at(-1) ?? '', /已从 GitHub 更新至 v1\.2\.8（abc1234）/);
+
+    // 2. Second update with same remote SHA short-circuits without re-downloading
+    replies.length = 0;
+    await handleSelfUpdate(deps, {
+      pkgRoot,
+      currentVersion: '1.2.8',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(tarballDownloads, 1);
+    assert.match(replies[0] ?? '', /当前已是 GitHub 最新提交（v1\.2\.8 · abc1234），无需更新/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });

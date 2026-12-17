@@ -2043,10 +2043,9 @@ export async function createBridgeRuntime(
       if (typeof notice.requestedAt === 'number' && Date.now() - notice.requestedAt > UPDATE_RESTART_NOTICE_MAX_AGE_MS) {
         return;
       }
-      const readyMessage =
-        notice.mode === 'git'
-          ? `热重启完成，新版服务已就绪（v${APP_VERSION} · ${notice.fromCommit ?? '?'} -> ${notice.toCommit ?? '?'}）。现在可以继续对话了。`
-          : `热重启完成，新版服务已就绪（v${notice.fromVersion} -> v${APP_VERSION}）。现在可以继续对话了。`;
+      const readyMessage = notice.toCommit
+        ? `热重启完成，新版服务已就绪（v${APP_VERSION} · ${notice.fromCommit ? `${notice.fromCommit} -> ` : ''}${notice.toCommit}）。现在可以继续对话了。`
+        : `热重启完成，新版服务已就绪（v${notice.fromVersion} -> v${APP_VERSION}）。现在可以继续对话了。`;
       const retryDelays = [0, 1500, 3000];
       for (let attempt = 0; attempt < retryDelays.length; attempt++) {
         if (shutdownController.signal.aborted) return;

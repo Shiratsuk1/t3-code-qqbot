@@ -255,7 +255,7 @@ export function formatSlashHelpText(): string {
     '• /status — 查看当前会话 ID、Provider、模型档位、运行状态与后台任务（别名 /info）',
     '• /tasks & /cancel [taskId|all] — 查看后台任务，或中断当前轮次/取消子任务（别名 /stop）',
     '• /log [行数|bridge|gateway|service|error|text] — 打包脱敏诊断日志并以文件形式回传，便于直接转发排障（别名 /logs、/日志）',
-    '• /update — 检查最新版本并按安装形态热重启更新（支持 npm 全局 / 离线包 / git 源码，别名 /upgrade）',
+    '• /update — 统一从 GitHub 拉取最新源码并热重启更新（支持 git / npm 全局 / 离线包安装，别名 /upgrade）',
   ].join('\n');
 }
 
@@ -1557,10 +1557,21 @@ async function runNpm(args: string[], cwd: string, timeout = 120_000): Promise<{
   return execFileAsync('npm', args, { cwd, env, windowsHide: true, timeout });
 }
 
+export const DEFAULT_GITHUB_REPO = 'Shiratsuk1/t3-code-qqbot';
+export const DEFAULT_GITHUB_BRANCH = 'main';
+export const GITHUB_COMMIT_MARKER_FILE = '.github-commit';
+
 export type SelfUpdateOptions = {
   pkgRoot?: string;
   currentVersion?: string;
+  githubRepo?: string;
+  githubBranch?: string;
+  githubApiBaseUrl?: string;
+  githubTarballBaseUrl?: string;
+  fetchImpl?: typeof fetch;
+  /** @deprecated kept for backwards compatibility */
   registryUrl?: string;
+  /** @deprecated kept for backwards compatibility */
   npmGlobalPrefix?: string;
 };
 
@@ -1595,15 +1606,17 @@ export async function handleSelfUpdate(deps: SlashHandlerDeps, options: SelfUpda
         return;
       }
       if (before === after) {
-        await deps.sendReply(`当前已是最新源码版本（v${currentVersion} · ${after}），无需更新。`);
+        await deps.sendReply(`当前已是 GitHub 最新源码版本（v${currentVersion} · ${after}），无需更新。`);
         return;
       }
       await runNpm(['install', '--no-audit', '--no-fund'], pkgRoot, 120_000);
       await runNpm(['run', 'build'], pkgRoot, 120_000);
+      const updatedPkgRaw = await readFile(join(pkgRoot, 'package.json'), 'utf8').catch(() => '{}');
+      const toVersion = (JSON.parse(updatedPkgRaw) as { version?: string }).version?.trim() || currentVersion;
       await deps.onBeforeUpdateRestart?.({
         mode: 'git',
         fromVersion: currentVersion,
-        toVersion: currentVersion,
+        toVersion,
         fromCommit: before,
         toCommit: after,
       });
@@ -1614,82 +1627,79 @@ export async function handleSelfUpdate(deps: SlashHandlerDeps, options: SelfUpda
       return;
     }
 
-    // Both npm-global and standalone installations check npm registry first for latest version + tarball
-    const registryUrl = options.registryUrl ?? 'https://registry.npmjs.org/t3-code-qqbot/latest';
-    const res = await fetch(registryUrl, {
-      headers: { Accept: 'application/json', 'User-Agent': `t3-code-qqbot/${currentVersion}` },
+    // Unified GitHub main branch update for both npm-global and standalone installations
+    const repo = options.githubRepo ?? DEFAULT_GITHUB_REPO;
+    const branch = options.githubBranch ?? DEFAULT_GITHUB_BRANCH;
+    const apiBase = (options.githubApiBaseUrl ?? 'https://api.github.com').replace(/\/+$/, '');
+    const tarballBase = (options.githubTarballBaseUrl ?? 'https://codeload.github.com').replace(/\/+$/, '');
+    const fetchImpl = options.fetchImpl ?? fetch;
+
+    const commitApiUrl = `${apiBase}/repos/${repo}/commits/${encodeURIComponent(branch)}`;
+    const res = await fetchImpl(commitApiUrl, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': `t3-code-qqbot/${currentVersion}`,
+      },
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) {
-      await deps.sendReply(`当前版本：v${currentVersion}。检查 npm 最新版本失败 (HTTP ${res.status})。`);
+      await deps.sendReply(`当前版本：v${currentVersion}。检查 GitHub 最新提交失败 (HTTP ${res.status})。`);
       return;
     }
-    const meta = (await res.json()) as {
-      version?: string;
-      dist?: { tarball?: string; integrity?: string; shasum?: string };
-    };
-    const latestVersion = meta.version?.trim();
-    if (!latestVersion) {
-      await deps.sendReply(`当前版本：v${currentVersion}。npm 返回的版本信息无效。`);
+    const meta = (await res.json()) as { sha?: string };
+    const remoteSha = meta.sha?.trim() ?? '';
+    if (!/^[0-9a-f]{7,40}$/i.test(remoteSha)) {
+      await deps.sendReply(`当前版本：v${currentVersion}。GitHub 返回的提交信息无效。`);
       return;
     }
-    if (compareSemver(latestVersion, currentVersion) <= 0) {
-      await deps.sendReply(`当前已是 npm 最新版本（v${currentVersion}），无需更新。`);
-      return;
-    }
-
-    if (mode === 'npm-global') {
-      await deps.sendReply(`发现 npm 新版本 v${latestVersion}（当前 v${currentVersion}），正在通过 npm 自动更新…`);
-      const installArgs = ['install', '-g', `t3-code-qqbot@${latestVersion}`, '--no-audit', '--no-fund'];
-      if (options.npmGlobalPrefix) {
-        installArgs.push('--prefix', options.npmGlobalPrefix);
-      }
-      // Use tmpdir() as cwd so Windows does not hold a directory handle on pkgRoot while npm renames it
-      await runNpm(installArgs, tmpdir(), 180_000);
-      await deps.onBeforeUpdateRestart?.({
-        mode: 'npm-global',
-        fromVersion: currentVersion,
-        toVersion: latestVersion,
-      });
-      await deps.sendReply(`已通过 npm 自动更新至 v${latestVersion}（原 v${currentVersion}），正在热重启服务以加载新版…`);
-      if (deps.triggerGracefulRestart) {
-        setTimeout(() => deps.triggerGracefulRestart!(), 800);
-      }
+    const shortSha = remoteSha.slice(0, 7);
+    const markerPath = join(pkgRoot, GITHUB_COMMIT_MARKER_FILE);
+    const localCommit = (await readFile(markerPath, 'utf8').catch(() => '')).trim();
+    const localShort = localCommit ? localCommit.slice(0, 7) : undefined;
+    if (localCommit && localCommit.toLowerCase() === remoteSha.toLowerCase()) {
+      await deps.sendReply(`当前已是 GitHub 最新提交（v${currentVersion} · ${shortSha}），无需更新。`);
       return;
     }
 
-    // Standalone release directory (e.g. extracted .zip/.tar.gz): download & apply official npm tarball cleanly
-    const tarballUrl = meta.dist?.tarball;
-    if (!tarballUrl || !tarballUrl.startsWith('https://')) {
-      await deps.sendReply(
-        `发现 npm 新版本 v${latestVersion}（当前 v${currentVersion}），但未获取到有效的下载包地址，请手动执行 npm i -g t3-code-qqbot@latest。`,
-      );
-      return;
-    }
+    await deps.sendReply(
+      `发现 GitHub 新提交 ${shortSha}（当前 v${currentVersion}${localShort ? ` · ${localShort}` : ''}），正在从 GitHub 拉取最新源码并构建…`,
+    );
 
-    await deps.sendReply(`发现 npm 新版本 v${latestVersion}（当前 v${currentVersion}），正在从 npm 拉取更新包…`);
-    const stageDir = await mkdtemp(join(tmpdir(), 't3-qqbot-update-'));
+    const tarballUrl = `${tarballBase}/${repo}/tar.gz/${remoteSha}`;
+    const stageDir = await mkdtemp(join(tmpdir(), 't3-qqbot-github-update-'));
     try {
-      const tgzPath = join(stageDir, `t3-code-qqbot-${latestVersion}.tgz`);
+      const tgzPath = join(stageDir, `t3-code-qqbot-${shortSha}.tar.gz`);
       const extractDir = join(stageDir, 'extracted');
       await mkdir(extractDir, { recursive: true });
 
-      const dl = await fetch(tarballUrl, { signal: AbortSignal.timeout(60_000) });
-      if (!dl.ok) throw new Error(`下载 npm 更新包失败 (HTTP ${dl.status})`);
+      const dl = await fetchImpl(tarballUrl, {
+        headers: { 'User-Agent': `t3-code-qqbot/${currentVersion}` },
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!dl.ok) throw new Error(`从 GitHub 下载更新包失败 (HTTP ${dl.status})`);
       const bytes = Buffer.from(await dl.arrayBuffer());
-      verifyTarballIntegrity(bytes, meta.dist);
       await writeFile(tgzPath, bytes);
 
       await execFileAsync('tar', ['-xzf', tgzPath, '-C', extractDir], { windowsHide: true, timeout: 60_000 });
-      const unpackedPkgDir = join(extractDir, 'package');
-      if (!existsSync(join(unpackedPkgDir, 'dist', 'bridge.mjs')) || !existsSync(join(unpackedPkgDir, 'package.json'))) {
-        throw new Error('下载的 npm 包结构不完整（缺少 dist/bridge.mjs 或 package.json）');
+      const entries = await readdir(extractDir, { withFileTypes: true });
+      const topDir = entries.find(e => e.isDirectory() && existsSync(join(extractDir, e.name, 'package.json')));
+      if (!topDir) {
+        throw new Error('下载的 GitHub 源码包结构不完整（未找到根目录 package.json）');
+      }
+      const unpackedRepoDir = join(extractDir, topDir.name);
+
+      // Build cleanly inside isolated staging directory before touching pkgRoot
+      await runNpm(['install', '--no-audit', '--no-fund'], unpackedRepoDir, 180_000);
+      await runNpm(['run', 'build'], unpackedRepoDir, 120_000);
+      if (!existsSync(join(unpackedRepoDir, 'dist', 'bridge.mjs')) || !existsSync(join(unpackedRepoDir, 'package.json'))) {
+        throw new Error('GitHub 源码构建结果不完整（缺少 dist/bridge.mjs 或 package.json）');
       }
 
       const oldPkgRaw = await readFile(join(pkgRoot, 'package.json'), 'utf8').catch(() => '{}');
-      const newPkgRaw = await readFile(join(unpackedPkgDir, 'package.json'), 'utf8');
+      const newPkgRaw = await readFile(join(unpackedRepoDir, 'package.json'), 'utf8');
       const oldDeps = JSON.stringify((JSON.parse(oldPkgRaw) as { dependencies?: unknown }).dependencies ?? {});
       const newDeps = JSON.stringify((JSON.parse(newPkgRaw) as { dependencies?: unknown }).dependencies ?? {});
+      const latestVersion = (JSON.parse(newPkgRaw) as { version?: string }).version?.trim() || currentVersion;
 
       // Replace runtime files only — never touch config.json, credentials.json, or state/
       for (const entry of [
@@ -1702,7 +1712,7 @@ export async function handleSelfUpdate(deps: SlashHandlerDeps, options: SelfUpda
         'config.example.json',
         'credentials.example.json',
       ]) {
-        const src = join(unpackedPkgDir, entry);
+        const src = join(unpackedRepoDir, entry);
         if (!existsSync(src)) continue;
         const dst = join(pkgRoot, entry);
         await cp(src, dst, { recursive: true, force: true });
@@ -1711,13 +1721,18 @@ export async function handleSelfUpdate(deps: SlashHandlerDeps, options: SelfUpda
       if (oldDeps !== newDeps) {
         await runNpm(['install', '--omit=dev', '--no-audit', '--no-fund'], pkgRoot, 180_000);
       }
+      await writeFile(markerPath, `${remoteSha}\n`, 'utf8');
 
       await deps.onBeforeUpdateRestart?.({
-        mode: 'standalone',
+        mode,
         fromVersion: currentVersion,
         toVersion: latestVersion,
+        ...(localShort ? { fromCommit: localShort } : {}),
+        toCommit: shortSha,
       });
-      await deps.sendReply(`已通过 npm 自动更新至 v${latestVersion}（原 v${currentVersion}），正在热重启服务以加载新版…`);
+      await deps.sendReply(
+        `已从 GitHub 更新至 v${latestVersion}（${localShort ? `${localShort} -> ` : ''}${shortSha}），正在热重启服务以加载新版…`,
+      );
       if (deps.triggerGracefulRestart) {
         setTimeout(() => deps.triggerGracefulRestart!(), 800);
       }
